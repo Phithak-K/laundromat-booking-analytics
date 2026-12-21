@@ -1,19 +1,19 @@
 # laundromat-booking-analytics (SpinFlow)
 
-Smart Laundromat Queue Booking, Virtual Holding Locker, IoT Telemetry Simulator, and NoSQL Analytics platform — **Initial Scaffold** built with **MongoDB 8 (Single-Node Replica Set + Time-Series)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)**, and **Next.js (App Router + strict TypeScript + Tailwind CSS)**.
+ระบบเว็บจัดการร้านสะดวกซักอัจฉริยะ (Smart Laundromat) ที่รวม **การจองคิวออนไลน์**, **ตะกร้าพักผ้าเสมือน (Virtual Holding Locker)**, **ตัวจำลองเครื่องซัก IoT (Telemetry Simulator)** และ **ระบบวิเคราะห์ข้อมูลด้วย NoSQL** — พัฒนาบนโครงสร้างตั้งต้น (**Initial Scaffold**) ด้วย **MongoDB 8 (Single-Node Replica Set + Time-Series)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)** และ **Next.js (App Router + Strict TypeScript + Tailwind CSS)**
 
-> **Scope Note:** This initial scaffold delivers a clean, runnable end-to-end architecture with strict typing, Decimal128 financial safety, isolated Docker Compose networking, typed Frontend-to-Backend API integration, and explicit `TODO` markers for advanced business rules and MongoDB Aggregation Pipelines.
+> **ขอบเขตของโครงสร้างตั้งต้น (Initial Scaffold):** รอบนี้วางสถาปัตยกรรมครบตั้งแต่ต้นจนจบที่รันใช้งานได้จริงด้วย Docker Compose โดยเน้น Strict Typing, ความแม่นยำด้านการเงินด้วย `Decimal128`, การแยกพอร์ตและ Volume อย่างอิสระ, การเชื่อมต่อ Frontend–Backend ผ่าน Typed API Client (ไม่มีข้อมูลจำลอง hardcode ฝั่งหน้าเว็บ) และวางจุด `TODO` ชัดเจนสำหรับต่อยอดลอจิกธุรกิจและ MongoDB Aggregation Pipelines ขั้นสูง
 
 ---
 
-## System Architecture
+## สถาปัตยกรรมระบบ (System Architecture)
 
 ```mermaid
 flowchart LR
-    subgraph Client["Clients (Browser / PWA)"]
-        Book["/book — Customer Mobile UI"]
-        Owner["/owner — Owner Dashboard"]
-        Sim["/simulator — Virtual IoT Simulator"]
+    subgraph Client["ผู้ใช้งาน (Browser / PWA)"]
+        Book["/book — หน้าจองคิวลูกค้า (Mobile-First)"]
+        Owner["/owner — แดชบอร์ดเจ้าของร้าน"]
+        Sim["/simulator — ตัวจำลองเครื่องซัก IoT"]
     end
 
     subgraph Web["web (Next.js App Router :3001 -> 3000)"]
@@ -26,7 +26,7 @@ flowchart LR
         WSHub["WebSocket Hub (/ws/live)"]
     end
 
-    subgraph NoSQL["NoSQL Data Layer"]
+    subgraph NoSQL["ชั้นฐานข้อมูล NoSQL"]
         Mongo["MongoDB 8 Replica Set rs0 (:27018 -> 27017)\nDocuments + Time-Series + Change Streams"]
         Redis["Redis 7 (:6380 -> 6379)\nTTL Reservation Locks & Countdowns"]
     end
@@ -45,7 +45,7 @@ flowchart LR
 
 ---
 
-## NoSQL Document & Time-Series Schema
+## โครงสร้างข้อมูล NoSQL (Document & Time-Series Schema)
 
 ```mermaid
 erDiagram
@@ -85,11 +85,13 @@ erDiagram
     HOLDING_SLOTS {
         ObjectId _id PK
         string slot_code UK
+        string slot_type "BASKET | LOCKER"
         string zone
         string status "EMPTY | OCCUPIED | MAINTENANCE"
         ObjectId current_booking_id FK
         string customer_alias
-        string pin_hint
+        string pin_hash "LOCKER only (DB-only)"
+        datetime pin_expires_at "LOCKER only"
         datetime occupied_since
         datetime updated_at
     }
@@ -108,46 +110,48 @@ erDiagram
 
 ---
 
-## Ports & Docker Isolation
+## พอร์ตและการแยกสภาพแวดล้อม Docker (Ports & Docker Isolation)
 
-Compose project name: `laundromat-booking-analytics` (isolated network `laundromat_net` and dedicated volumes).
+ชื่อโปรเจกต์ Docker Compose: `laundromat-booking-analytics` (แยกเครือข่าย `laundromat_net` และ Named Volumes เฉพาะโปรเจกต์ ไม่ชนกับโปรเจกต์อื่นในเครื่อง)
 
-| Service | Container Name | Host Port | Container Port | Notes |
+| บริการ (Service) | ชื่อ Container | พอร์ตเครื่อง Host | พอร์ตใน Container | รายละเอียด |
 | :--- | :--- | :---: | :---: | :--- |
-| **Frontend (`web`)** | `laundromat-web` | `3001` | `3000` | Next.js standalone, non-root user |
-| **Backend (`api`)** | `laundromat-api` | `8001` | `8000` | FastAPI + Uvicorn, non-root user, Swagger at `/docs` |
-| **MongoDB 8 (`mongo`)** | `laundromat-mongo` | `27018` | `27017` | Single-node Replica Set `rs0` (auto-initialized by `mongo-init`) |
-| **Redis 7 (`redis`)** | `laundromat-redis` | `6380` | `6379` | Append-only persistence for TTL holds & countdowns |
+| **Frontend (`web`)** | `laundromat-web` | `3001` | `3000` | Next.js แบบ standalone รันด้วย non-root user |
+| **Backend (`api`)** | `laundromat-api` | `8001` | `8000` | FastAPI + Uvicorn รันด้วย non-root user (Swagger ที่ `/docs`) |
+| **MongoDB 8 (`mongo`)** | `laundromat-mongo` | `27018` | `27017` | Single-node Replica Set `rs0` (ตั้งค่าอัตโนมัติผ่าน `mongo-init`) |
+| **Redis 7 (`redis`)** | `laundromat-redis` | `6380` | `6379` | เปิด AOF persistence สำหรับ TTL hold lock และตัวนับถอยหลัง |
 
-### Connection URIs
-- **Inside Docker network:** `mongodb://mongo:27017/laundromat_db?replicaSet=rs0`
-- **From Host machine (local dev / Compass):** `mongodb://127.0.0.1:27018/laundromat_db?directConnection=true`
+### ที่อยู่การเชื่อมต่อ MongoDB (Connection URIs)
+- **ภายในเครือข่าย Docker (container `api`):** `mongodb://mongo:27017/laundromat_db?replicaSet=rs0`
+- **จากเครื่อง Host (รัน dev / Pytest / MongoDB Compass):** `mongodb://127.0.0.1:27018/laundromat_db?directConnection=true`
 
 ---
 
-## Quick Start (Docker Compose)
+## เริ่มต้นรันระบบอย่างรวดเร็ว (Quick Start ด้วย Docker Compose)
 
-1. Copy the environment example (optional — defaults work out of the box):
+1. คัดลอกไฟล์ตัวอย่างตัวแปรสภาพแวดล้อม (ไม่บังคับ — ค่าเริ่มต้นสามารถรันได้ทันที):
    ```bash
    cp .env.example .env
    ```
-2. Build and start all services:
+2. Build และสตาร์ททุกบริการ:
    ```bash
    docker compose up --build
    ```
-3. Open the endpoints:
-   - **Web App (Role Switcher):** http://localhost:3001
-   - **Customer Mobile Booking:** http://localhost:3001/book
-   - **Owner Analytics Dashboard:** http://localhost:3001/owner
-   - **Virtual IoT Simulator:** http://localhost:3001/simulator
-   - **API Swagger Docs:** http://localhost:8001/docs
-   - **Health Check:** http://localhost:8001/api/health
+   > หมายเหตุ: ระบบจะตั้งค่า Replica Set `rs0`, สร้าง Time-Series collection (`machine_telemetry`) + Indexes และเติมข้อมูลเริ่มต้น (เครื่องซัก/อบ 4 เครื่อง, ช่องตะกร้า `H-01`–`H-03` โหมด `BASKET`, ตู้ล็อกเกอร์ `L-01`–`L-02` โหมด `LOCKER` และตั๋วจองตัวอย่าง 1 รายการ) ให้อัตโนมัติ
+
+3. เปิดใช้งานผ่านเบราว์เซอร์:
+   - **หน้าแรก (สลับบทบาท & เช็กสถานะระบบ):** http://localhost:3001
+   - **หน้าจองคิวลูกค้า (Mobile-First):** http://localhost:3001/book
+   - **แดชบอร์ดเจ้าของร้าน (Owner Analytics):** http://localhost:3001/owner
+   - **ตัวจำลองเครื่องซัก IoT (Simulator):** http://localhost:3001/simulator
+   - **เอกสาร API (Swagger UI):** http://localhost:8001/docs
+   - **ตรวจสอบสถานะระบบ (Health Check):** http://localhost:8001/api/health
 
 ---
 
-## Local Development & Verification
+## การพัฒนาและทดสอบบนเครื่อง (Local Development & Verification)
 
-### Backend (`api/`)
+### ฝั่ง Backend (`api/`)
 ```bash
 cd api
 python -m venv .venv
@@ -159,11 +163,11 @@ python -m venv .venv
 pip install -r requirements.txt
 python -m pytest -v
 
-# Run API locally against Docker Mongo/Redis:
+# ตัวอย่างการรัน API บนเครื่องโดยต่อไปยัง MongoDB/Redis ใน Docker:
 # MONGO_URI=mongodb://127.0.0.1:27018/laundromat_db?directConnection=true REDIS_URL=redis://127.0.0.1:6380/0 uvicorn app.main:app --reload --port 8001
 ```
 
-### Frontend (`web/`)
+### ฝั่ง Frontend (`web/`)
 ```bash
 cd web
 npm install
@@ -175,9 +179,26 @@ npm run dev -- --port 3001
 
 ---
 
-## Architectural Guardrails Built In
-- **Native PyMongo Async:** Uses `from pymongo import AsyncMongoClient` (`pymongo>=4.13`) — zero `motor` usage.
-- **Exact Financial Precision:** All THB prices, surcharges, overtime rates, and utility costs use Python `decimal.Decimal` ↔ MongoDB `bson.decimal128.Decimal128` (raw binary floats are rejected by schema validation).
-- **Strict TypeScript:** `strict: true` and `0` explicit `any` across `web/src`.
-- **Zero Hardcoded Mock Data on Frontend:** Every route queries the FastAPI backend through the typed API client (`web/src/lib/api.ts`).
-- **Non-Root Containers:** Both `api/Dockerfile` and `web/Dockerfile` drop privileges to dedicated non-root users.
+## มาตรฐานสถาปัตยกรรมที่วางไว้ในระบบ (Architectural Guardrails)
+- **PyMongo Native Async:** ใช้ `from pymongo import AsyncMongoClient` (`pymongo>=4.13`) โดยตรง ไม่ใช้ไลบรารี `motor` ที่เลิกสนับสนุนแล้ว
+- **ความแม่นยำทางการเงินและพลังงาน:** ค่าบริการ ค่าปรับ และต้นทุนไฟ/น้ำทั้งหมดใช้ `decimal.Decimal` (Python) คู่กับ `bson.decimal128.Decimal128` (MongoDB) และปฏิเสธ binary `float` ตั้งแต่ชั้น Schema Validation (ส่งออกผ่าน JSON เป็น fixed-precision string เช่น `"45.00"`)
+- **Strict TypeScript (0 `any`):** เปิด `strict: true` ใน `tsconfig.json` และบังคับกฎ `@typescript-eslint/no-explicit-any: "error"` ทั่วทั้ง `web/src`
+- **ไม่มีข้อมูลจำลอง Hardcode ฝั่งหน้าเว็บ:** ทุกหน้าจอเรียกข้อมูลจริงจาก FastAPI ผ่าน Typed API Client (`web/src/lib/api.ts`) โดยแยก `NEXT_PUBLIC_API_URL` (ฝั่งเบราว์เซอร์) และ `INTERNAL_API_URL` (ฝั่ง SSR ในเครือข่าย Docker)
+- **ความปลอดภัยระดับ Container:** ทั้ง `api/Dockerfile` และ `web/Dockerfile` รันโปรเซสด้วย non-root user
+
+---
+
+## ข้อควรพิจารณาด้าน NoSQL & Trade-offs (Design Decisions)
+
+- **การกันจองซ้อน (Double-Booking Prevention) — ทำไม Compound Index อย่างเดียวไม่พอ:**
+  - Compound Index (เช่น `(machine_id, status)` หรือในเฟสขยายแบบช่วงเวลา `(machine_id, wash_start_at, wash_end_at)`) ช่วยเร่งความเร็วในการค้นหา (`IXSCAN`) แต่ **ไม่สามารถบังคับความเป็นเอกลักษณ์แบบช่วงเวลาทับซ้อน (Time-Range Uniqueness)** ได้ด้วยตัวมันเอง
+  - **Trade-off ที่เลือกใช้:** ใช้ **Redis `SET NX EX` TTL Lock** เป็นด่านหน้าเพื่อกัน Race Condition แบบความหน่วงต่ำ (และหมดอายุอัตโนมัติใน 5 นาทีหากลูกค้าไม่มาเช็กอิน) ควบคู่กับ **Atomic `find_one_and_update` / MongoDB Multi-Document Transaction** บน Replica Set `rs0` เป็นด่านยืนยันความถูกต้องระดับฐานข้อมูล
+- **Polymorphic Document ใน `holding_slots` (`BASKET` และ `LOCKER`):**
+  - `BASKET` (ค่าเริ่มต้นสำหรับเดโม): เก็บเฉพาะฟิลด์พื้นฐาน (`slot_code`, `slot_type`, `zone`, `status`, `current_booking_id`, `customer_alias`, `occupied_since`, `updated_at`) โดยไม่สร้างฟิลด์ PIN
+  - `LOCKER` (โหมดเสริมรับผ้าด้วยตัวเอง): เก็บฟิลด์เพิ่มเติม `pin_hash` (เก็บเฉพาะใน MongoDB ไม่ส่งออกผ่าน REST API) และ `pin_expires_at` เพื่อรองรับการปลดล็อกด้วย PIN 4 หลัก
+- **Partial Index บน `bookings` ใช้ `$in` เท่านั้น และไม่ตั้ง `unique=True`:**
+  - MongoDB `partialFilterExpression` ไม่รองรับ `$ne` หรือ `$nin` ดังนั้น `idx_bookings_active_machine_partial` จึงกำหนดสถานะด้วย `status: { $in: [...] }` และตั้ง `unique=False` เพื่อให้ในเฟส 2 สามารถเก็บคิวล่วงหน้าหลายรายการบน `machine_id` เดียวกันที่ช่วงเวลาไม่ทับซ้อนได้
+- **ขอบเขตของ MongoDB Change Streams vs Time-Series Collection:**
+  - MongoDB ไม่รองรับการเปิด Change Streams โดยตรงบน Time-Series Collection (`machine_telemetry`) ดังนั้น [ws_manager.py](api/app/services/ws_manager.py) จึงออกแบบให้ Change Streams ติดตามเฉพาะคอลเลกชันเอกสารปกติคือ **`machines`**, **`bookings`** และ **`holding_slots`** ส่วนข้อมูลเซนเซอร์ใน `machine_telemetry` จะถูกบันทึกและยิงเข้า WebSocket Hub โดยตรงจาก [simulator_service.py](api/app/services/simulator_service.py)
+- **Idempotent Replica Set Bootstrap:**
+  - `mongo-init` ตรวจ `rs.status()` ก่อนเรียก `rs.initiate(...)` เพื่อไม่ให้พังเมื่อรีสตาร์ท และฝั่ง `api` ([db.py](api/app/db.py)) มีกลไก retry รอจน `hello().isWritablePrimary` เป็น `true` ก่อนสร้าง Time-Series collection และ Indexes

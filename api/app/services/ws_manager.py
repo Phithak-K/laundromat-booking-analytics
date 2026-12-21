@@ -11,6 +11,15 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 logger = logging.getLogger(__name__)
 
+# MongoDB Change Streams are intentionally scoped to standard document collections ONLY.
+# Time-Series collections (`machine_telemetry`) do NOT support Change Streams; simulated
+# telemetry events are persisted by `simulator_service.py` and pushed directly via `broadcast_json`.
+CHANGE_STREAM_COLLECTIONS: tuple[str, ...] = (
+    "machines",
+    "bookings",
+    "holding_slots",
+)
+
 
 class WebSocketManager:
     """Tracks connected WebSocket clients and broadcasts live JSON events."""
@@ -55,9 +64,15 @@ class WebSocketManager:
     async def start_change_stream_watcher(self, db: AsyncDatabase[dict[str, Any]] | None) -> None:
         """Placeholder hook for MongoDB Replica Set Change Streams fan-out.
 
+        IMPORTANT:
+          - Watch ONLY `CHANGE_STREAM_COLLECTIONS` (`machines`, `bookings`, `holding_slots`).
+          - Do NOT open a Change Stream on the Time-Series collection `machine_telemetry`
+            (MongoDB does not support Change Streams on Time-Series collections; telemetry
+            updates are pushed straight to this hub from `simulator_service.py`).
+
         TODO(nosql-realtime):
-          - Launch a resilient background task watching `db.machines.watch(full_document="updateLookup")`
-            and `db.bookings.watch(full_document="updateLookup")` using a persisted resume token.
+          - Launch resilient background tasks watching `machines`, `bookings`, and `holding_slots`
+            with `full_document="updateLookup"` and a persisted resume token.
           - Normalize BSON ObjectId/Decimal128 payloads via `serialize_mongo_doc` and call
             `self.broadcast_json(...)` on status changes so `/book` and `/owner` update in real time.
         """

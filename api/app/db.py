@@ -6,6 +6,7 @@ Creates MongoDB indexes and the `machine_telemetry` Time-Series collection idemp
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -21,6 +22,24 @@ logger = logging.getLogger(__name__)
 
 TELEMETRY_COLLECTION = "machine_telemetry"
 TELEMETRY_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
+
+# MongoDB partialFilterExpression does NOT support $ne / $nin; always enumerate with $in.
+ACTIVE_BOOKING_STATUSES: list[str] = [
+    "RESERVED",
+    "CHECKED_IN",
+    "RUNNING",
+    "WASH_COMPLETED",
+    "MOVED_TO_HOLDING",
+]
+ACTIVE_BOOKINGS_PARTIAL_FILTER: dict[str, Any] = {
+    "status": {"$in": ACTIVE_BOOKING_STATUSES}
+}
+# Explicitly non-unique: Phase 2 supports multiple non-overlapping bookings per machine_id.
+ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC: dict[str, Any] = {
+    "name": "idx_bookings_active_machine_partial",
+    "unique": False,
+    "partialFilterExpression": ACTIVE_BOOKINGS_PARTIAL_FILTER,
+}
 
 
 class DatabaseManager:
@@ -49,15 +68,14 @@ class DatabaseManager:
             socket_timeout=3,
         )
 
-        # Verify MongoDB connectivity and provision collections/indexes when reachable
-        try:
-            await self.db.command("ping")
-            logger.info("Connected to MongoDB database '%s'.", self.settings.mongo_db_name)
+        # Wait/retry until MongoDB Replica Set PRIMARY is writable before creating indexes
+        primary_ready = await self._wait_for_mongo_primary()
+        if primary_ready:
+            logger.info("Connected to MongoDB PRIMARY for database '%s'.", self.settings.mongo_db_name)
             await self.ensure_indexes()
-        except PyMongoError as exc:
+        else:
             logger.warning(
-                "MongoDB unreachable during startup (%s). API will run in degraded health mode.",
-                exc,
+                "MongoDB PRIMARY not ready during startup. API will run in degraded health mode."
             )
 
         # Verify Redis connectivity
@@ -69,6 +87,33 @@ class DatabaseManager:
                 "Redis unreachable during startup (%s). Ephemeral lock features will be degraded.",
                 exc,
             )
+
+    async def _wait_for_mongo_primary(self) -> bool:
+        """Retry `hello` until MongoDB is reachable and reports `isWritablePrimary=True`."""
+        if self.db is None:
+            return False
+
+        attempts = max(1, self.settings.mongo_startup_retries)
+        for attempt in range(1, attempts + 1):
+            try:
+                hello = await self.db.command("hello")
+                if bool(hello.get("isWritablePrimary", False)):
+                    return True
+                logger.info(
+                    "MongoDB reachable (attempt %d/%d) but waiting for rs0 PRIMARY election...",
+                    attempt,
+                    attempts,
+                )
+            except PyMongoError as exc:
+                logger.info(
+                    "Waiting for MongoDB connection (attempt %d/%d): %s",
+                    attempt,
+                    attempts,
+                    exc,
+                )
+            if attempt < attempts:
+                await asyncio.sleep(self.settings.mongo_startup_retry_delay_s)
+        return False
 
     async def ensure_indexes(self) -> None:
         """Create Time-Series collection and operational indexes idempotently."""
@@ -111,18 +156,24 @@ class DatabaseManager:
             [("status", ASCENDING), ("created_at", DESCENDING)],
             name="idx_bookings_status_created",
         )
+        # Non-unique partial index: speeds up active-queue lookups while allowing future non-overlapping slots
+        await self.db.bookings.create_index(
+            [("machine_id", ASCENDING), ("created_at", DESCENDING)],
+            **ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC,
+        )
         await self.db.bookings.create_index(
             [("hold_expires_at", ASCENDING)],
             sparse=True,
             name="idx_bookings_hold_expires_sparse",
         )
 
-        # holding_slots indexes
+        # holding_slots indexes (polymorphic BASKET | LOCKER)
         await self.db.holding_slots.create_index(
             [("slot_code", ASCENDING)], unique=True, name="uq_holding_slots_code"
         )
         await self.db.holding_slots.create_index(
-            [("status", ASCENDING)], name="idx_holding_slots_status"
+            [("slot_type", ASCENDING), ("status", ASCENDING)],
+            name="idx_holding_slots_type_status",
         )
 
         # machine_telemetry Time-Series secondary index

@@ -97,6 +97,11 @@ class BookingStatus(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class HoldingSlotType(StrEnum):
+    BASKET = "BASKET"
+    LOCKER = "LOCKER"
+
+
 class HoldingSlotStatus(StrEnum):
     EMPTY = "EMPTY"
     OCCUPIED = "OCCUPIED"
@@ -289,6 +294,7 @@ class HoldingSlotCreate(BaseModel):
 
     slot_code: str = Field(min_length=2, max_length=20, pattern=r"^[A-Z0-9-]+$")
     zone: str = Field(min_length=2, max_length=60)
+    slot_type: HoldingSlotType = HoldingSlotType.BASKET
 
 
 class HoldingSlotAssignRequest(BaseModel):
@@ -299,15 +305,19 @@ class HoldingSlotAssignRequest(BaseModel):
 
 
 class HoldingSlotOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    """Public holding slot representation (`pin_hash` is stored in MongoDB for LOCKER only and never exposed)."""
+
+    model_config = ConfigDict(from_attributes=True, extra="ignore")
 
     id: PyObjectId
     slot_code: str
+    slot_type: HoldingSlotType = HoldingSlotType.BASKET
     zone: str
     status: HoldingSlotStatus
     current_booking_id: PyObjectId | None = None
     customer_alias: str | None = None
-    pin_hint: str | None = None
+    has_pin: bool = False
+    pin_expires_at: UtcDatetime | None = None
     occupied_since: UtcDatetime | None = None
     updated_at: UtcDatetime
 

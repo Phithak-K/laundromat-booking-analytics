@@ -32,6 +32,8 @@ export type BookingStatus =
   | "CANCELLED"
   | "EXPIRED";
 
+export type HoldingSlotType = "BASKET" | "LOCKER";
+
 export type HoldingSlotStatus = "EMPTY" | "OCCUPIED" | "MAINTENANCE";
 
 export type TelemetryEventType =
@@ -150,6 +152,7 @@ export interface BookingOut {
 export interface HoldingSlotCreate {
   slot_code: string;
   zone: string;
+  slot_type?: HoldingSlotType;
 }
 
 export interface HoldingSlotAssignRequest {
@@ -160,11 +163,13 @@ export interface HoldingSlotAssignRequest {
 export interface HoldingSlotOut {
   id: ObjectIdString;
   slot_code: string;
+  slot_type: HoldingSlotType;
   zone: string;
   status: HoldingSlotStatus;
   current_booking_id: ObjectIdString | null;
   customer_alias: string | null;
-  pin_hint: string | null;
+  has_pin: boolean;
+  pin_expires_at: IsoDateString | null;
   occupied_since: IsoDateString | null;
   updated_at: IsoDateString;
 }

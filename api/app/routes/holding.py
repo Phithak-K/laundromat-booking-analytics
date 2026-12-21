@@ -1,31 +1,37 @@
-"""Virtual Holding Locker / Basket Rack routes."""
+"""Virtual Holding Basket / Smart Locker routes (`BASKET` default, `LOCKER` optional)."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db import get_mongo_db
-from app.schemas import HoldingSlotAssignRequest, HoldingSlotCreate, HoldingSlotOut
+from app.schemas import (
+    HoldingSlotAssignRequest,
+    HoldingSlotCreate,
+    HoldingSlotOut,
+    HoldingSlotType,
+)
 from app.services import holding_service
 
 router = APIRouter(prefix="/api/holding-slots", tags=["holding-slots"])
 
 
-@router.get("", response_model=list[HoldingSlotOut], summary="List virtual holding basket slots")
+@router.get("", response_model=list[HoldingSlotOut], summary="List polymorphic holding slots (BASKET / LOCKER)")
 async def list_holding_slots(
+    slot_type: HoldingSlotType | None = Query(default=None),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> list[HoldingSlotOut]:
-    return await holding_service.list_holding_slots(db)
+    return await holding_service.list_holding_slots(db, slot_type=slot_type)
 
 
 @router.post(
     "",
     response_model=HoldingSlotOut,
     status_code=status.HTTP_201_CREATED,
-    summary="Create a new holding basket slot",
+    summary="Create a new holding slot (defaults to BASKET; supports LOCKER)",
 )
 async def create_holding_slot(
     payload: HoldingSlotCreate,
@@ -37,7 +43,7 @@ async def create_holding_slot(
 @router.post(
     "/assign",
     response_model=HoldingSlotOut,
-    summary="Assign a booking to an empty holding slot (scaffold)",
+    summary="Assign a booking to an empty BASKET or LOCKER slot (scaffold)",
 )
 async def assign_holding_slot(
     payload: HoldingSlotAssignRequest,

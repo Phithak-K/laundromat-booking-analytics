@@ -8,6 +8,7 @@ import type {
   HoldingSlotAssignRequest,
   HoldingSlotCreate,
   HoldingSlotOut,
+  HoldingSlotType,
   MachineCreate,
   MachineOut,
   MachineStatus,
@@ -160,8 +161,15 @@ export function transitionBooking(
   });
 }
 
-export function listHoldingSlots(): Promise<HoldingSlotOut[]> {
-  return requestJson<HoldingSlotOut[]>("/api/holding-slots");
+export function listHoldingSlots(params?: {
+  slot_type?: HoldingSlotType;
+}): Promise<HoldingSlotOut[]> {
+  const query = new URLSearchParams();
+  if (params?.slot_type) {
+    query.set("slot_type", params.slot_type);
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return requestJson<HoldingSlotOut[]>(`/api/holding-slots${suffix}`);
 }
 
 export function createHoldingSlot(

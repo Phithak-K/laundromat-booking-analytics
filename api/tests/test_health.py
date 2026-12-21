@@ -12,19 +12,26 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
 
-from app.db import get_db_manager
+from app.db import (
+    ACTIVE_BOOKINGS_PARTIAL_FILTER,
+    ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC,
+    TELEMETRY_COLLECTION,
+    get_db_manager,
+)
 from app.main import create_app
 from app.schemas import (
     ALLOWED_BOOKING_TRANSITIONS,
     BookingStatus,
+    HoldingSlotType,
     MachineCreate,
     MachineEnergyProfile,
     MachinePricing,
     MachineType,
     WaterTemperature,
 )
+from app.services.holding_service import build_holding_slot_doc, to_holding_slot_out
 from app.services.pricing_service import calculate_initial_pricing_snapshot
-from app.services.ws_manager import WebSocketManager
+from app.services.ws_manager import CHANGE_STREAM_COLLECTIONS, WebSocketManager
 from app.utils.serializers import (
     decimal128_to_decimal,
     decimal_to_decimal128,
@@ -148,3 +155,59 @@ def test_pricing_service_decimal_precision_and_transitions() -> None:
 
     assert BookingStatus.MOVED_TO_HOLDING in ALLOWED_BOOKING_TRANSITIONS[BookingStatus.WASH_COMPLETED]
     assert BookingStatus.RUNNING not in ALLOWED_BOOKING_TRANSITIONS[BookingStatus.COMPLETED]
+
+
+def test_nosql_index_and_change_stream_guardrails() -> None:
+    # Partial index on bookings must use $in (MongoDB rejects $ne/$nin in partialFilterExpression)
+    status_filter = ACTIVE_BOOKINGS_PARTIAL_FILTER["status"]
+    assert "$in" in status_filter
+    assert "$ne" not in status_filter
+    assert "$nin" not in status_filter
+
+    # Partial index must NOT be unique so Phase 2 can store multiple non-overlapping bookings per machine
+    assert ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC["name"] == "idx_bookings_active_machine_partial"
+    assert ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC["unique"] is False
+
+    # Change Streams must watch only regular document collections, never the Time-Series collection
+    assert set(CHANGE_STREAM_COLLECTIONS) == {"machines", "bookings", "holding_slots"}
+    assert TELEMETRY_COLLECTION not in CHANGE_STREAM_COLLECTIONS
+
+
+def test_polymorphic_holding_slots_basket_and_locker() -> None:
+    now = utc_now()
+
+    basket_doc = build_holding_slot_doc(
+        slot_code="H-01",
+        zone="Front Basket Rack",
+        slot_type=HoldingSlotType.BASKET,
+        now=now,
+    )
+    basket_doc["_id"] = ObjectId()
+    assert basket_doc["slot_type"] == "BASKET"
+    assert "pin_hash" not in basket_doc
+    assert "pin_expires_at" not in basket_doc
+
+    basket_out = to_holding_slot_out(basket_doc)
+    assert basket_out.slot_type == HoldingSlotType.BASKET
+    assert basket_out.has_pin is False
+    assert basket_out.pin_expires_at is None
+
+    locker_doc = build_holding_slot_doc(
+        slot_code="L-01",
+        zone="Smart Locker Wall",
+        slot_type=HoldingSlotType.LOCKER,
+        now=now,
+    )
+    locker_doc["_id"] = ObjectId()
+    locker_doc["pin_hash"] = "salted-hash-secret"
+    locker_doc["pin_expires_at"] = now
+    assert locker_doc["slot_type"] == "LOCKER"
+    assert "pin_hash" in locker_doc
+    assert "pin_expires_at" in locker_doc
+
+    locker_out = to_holding_slot_out(locker_doc)
+    dumped = json.loads(locker_out.model_dump_json())
+    assert dumped["slot_type"] == "LOCKER"
+    assert dumped["has_pin"] is True
+    assert dumped["pin_expires_at"] is not None
+    assert "pin_hash" not in dumped

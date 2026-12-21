@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     mongo_uri: str = "mongodb://127.0.0.1:27018/laundromat_db?directConnection=true"
     mongo_db_name: str = "laundromat_db"
     mongo_server_selection_timeout_ms: int = 5000
+    mongo_startup_retries: int = 5
+    mongo_startup_retry_delay_s: float = 1.0
 
     # Redis (Ephemeral TTL holds & live cycle countdowns)
     redis_url: str = "redis://127.0.0.1:6380/0"

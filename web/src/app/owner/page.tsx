@@ -175,10 +175,12 @@ export default function OwnerDashboardPage() {
               )}
             </section>
 
-            {/* Virtual Holding Locker Queue */}
+            {/* Virtual Holding Basket & Locker Queue */}
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-              <h2 className="text-base font-bold text-slate-900">Holding Basket Queue</h2>
-              <p className="text-xs text-slate-500">Virtual Locker (`holding_slots`)</p>
+              <h2 className="text-base font-bold text-slate-900">Holding Queue (Basket / Locker)</h2>
+              <p className="text-xs text-slate-500">
+                Polymorphic `holding_slots` (`BASKET` default · `LOCKER` PIN mode)
+              </p>
 
               <div className="mt-4 space-y-2.5">
                 {holdingSlots.length === 0 ? (
@@ -190,13 +192,29 @@ export default function OwnerDashboardPage() {
                   holdingSlots.map((slot) => (
                     <div
                       key={slot.id}
-                      className="flex items-center justify-between rounded-xl border border-slate-200 p-3"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-3"
                     >
                       <div>
-                        <p className="text-sm font-semibold text-slate-900">{slot.slot_code}</p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-sm font-semibold text-slate-900">{slot.slot_code}</p>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              slot.slot_type === "LOCKER"
+                                ? "bg-indigo-50 text-indigo-700"
+                                : "bg-slate-100 text-slate-700"
+                            }`}
+                          >
+                            {slot.slot_type}
+                          </span>
+                        </div>
                         <p className="text-xs text-slate-500">
                           {slot.customer_alias ?? slot.zone}
                         </p>
+                        {slot.slot_type === "LOCKER" && slot.has_pin ? (
+                          <p className="mt-0.5 text-[11px] text-indigo-700">
+                            PIN active · expires {formatDateTime(slot.pin_expires_at)}
+                          </p>
+                        ) : null}
                       </div>
                       <StatusBadge status={slot.status} />
                     </div>

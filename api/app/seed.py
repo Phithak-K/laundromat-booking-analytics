@@ -21,11 +21,12 @@ from app.config import get_settings
 from app.db import DatabaseManager
 from app.schemas import (
     BookingStatus,
-    HoldingSlotStatus,
+    HoldingSlotType,
     MachineStatus,
     MachineType,
     WaterTemperature,
 )
+from app.services.holding_service import build_holding_slot_doc
 from app.utils.serializers import prepare_mongo_doc, utc_now
 
 logger = logging.getLogger(__name__)
@@ -138,19 +139,25 @@ def _starter_machines() -> list[dict[str, Any]]:
 
 def _starter_holding_slots() -> list[dict[str, Any]]:
     now = utc_now()
-    return [
-        {
-            "slot_code": f"H-{idx:02d}",
-            "zone": "Front Basket Rack",
-            "status": HoldingSlotStatus.EMPTY.value,
-            "current_booking_id": None,
-            "customer_alias": None,
-            "pin_hint": None,
-            "occupied_since": None,
-            "updated_at": now,
-        }
-        for idx in range(1, 5)
+    baskets = [
+        build_holding_slot_doc(
+            slot_code=f"H-{idx:02d}",
+            zone="Front Basket Rack",
+            slot_type=HoldingSlotType.BASKET,
+            now=now,
+        )
+        for idx in range(1, 4)
     ]
+    lockers = [
+        build_holding_slot_doc(
+            slot_code=f"L-{idx:02d}",
+            zone="Smart Locker Wall",
+            slot_type=HoldingSlotType.LOCKER,
+            now=now,
+        )
+        for idx in range(1, 3)
+    ]
+    return baskets + lockers
 
 
 async def seed_initial_data(db: AsyncDatabase[dict[str, Any]]) -> dict[str, int]:
