@@ -1,0 +1,11 @@
+{
+  "name": "SpinFlow — Smart Laundromat",
+  "short_name": "SpinFlow",
+  "description": "Smart laundromat queue booking, virtual holding locker, and NoSQL analytics.",
+  "start_url": "/book",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0284c7",
+  "orientation": "portrait-primary",
+  "categories": ["utilities", "lifestyle"]
+}

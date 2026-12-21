@@ -1,0 +1,145 @@
+name: laundromat-booking-analytics
+
+services:
+  mongo:
+    image: mongo:8
+    container_name: laundromat-mongo
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27018:27017"
+    volumes:
+      - laundromat_mongo_data:/data/db
+      - laundromat_mongo_config:/data/configdb
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - laundromat_net
+
+  mongo-init:
+    image: mongo:8
+    container_name: laundromat-mongo-init
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: "no"
+    entrypoint:
+      - mongosh
+      - --host
+      - mongo:27017
+      - --quiet
+      - --eval
+      - |
+        try {
+          const status = rs.status();
+          print("Replica set already initialized:", status.set);
+        } catch (err) {
+          print("Initializing single-node replica set rs0...");
+          rs.initiate({
+            _id: "rs0",
+            members: [{ _id: 0, host: "mongo:27017" }]
+          });
+        }
+        let ready = false;
+        for (let i = 0; i < 30; i++) {
+          const hello = db.hello();
+          if (hello.isWritablePrimary) {
+            print("Replica set rs0 PRIMARY is ready.");
+            ready = true;
+            break;
+          }
+          sleep(1000);
+        }
+        if (!ready) {
+          quit(1);
+        }
+    networks:
+      - laundromat_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: laundromat-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6380:6379"
+    volumes:
+      - laundromat_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - laundromat_net
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: laundromat-api
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/laundromat_db?replicaSet=rs0}
+      MONGO_DB_NAME: ${MONGO_DB_NAME:-laundromat_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3001,http://127.0.0.1:3001}
+      AUTO_SEED_ON_STARTUP: ${AUTO_SEED_ON_STARTUP:-true}
+      HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - laundromat_net
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8001}
+        NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8001}
+    container_name: laundromat-web
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "3001:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8001}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8001}
+      INTERNAL_API_URL: ${INTERNAL_API_URL:-http://api:8000}
+    restart: unless-stopped
+    networks:
+      - laundromat_net
+
+volumes:
+  laundromat_mongo_data:
+  laundromat_mongo_config:
+  laundromat_redis_data:
+
+networks:
+  laundromat_net:
+    driver: bridge

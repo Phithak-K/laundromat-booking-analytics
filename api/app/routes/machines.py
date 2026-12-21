@@ -1,0 +1,125 @@
+"""Machine inventory & live status routes (initial CRUD scaffold)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pymongo import ASCENDING, ReturnDocument
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import DuplicateKeyError
+
+from app.db import get_mongo_db
+from app.schemas import (
+    MachineCreate,
+    MachineOut,
+    MachineStatus,
+    MachineType,
+    MachineUpdate,
+)
+from app.utils.serializers import (
+    prepare_mongo_doc,
+    serialize_mongo_doc,
+    str_to_object_id,
+    utc_now,
+)
+
+router = APIRouter(prefix="/api/machines", tags=["machines"])
+
+
+@router.get("", response_model=list[MachineOut], summary="List washers and dryers")
+async def list_machines(
+    machine_type: MachineType | None = Query(default=None),
+    machine_status: MachineStatus | None = Query(default=None, alias="status"),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> list[MachineOut]:
+    query: dict[str, Any] = {}
+    if machine_type is not None:
+        query["machine_type"] = machine_type.value
+    if machine_status is not None:
+        query["status"] = machine_status.value
+
+    docs = await db.machines.find(query).sort("code", ASCENDING).to_list(length=200)
+    return [MachineOut.model_validate(serialize_mongo_doc(doc)) for doc in docs]
+
+
+@router.post(
+    "",
+    response_model=MachineOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register a new washer or dryer",
+)
+async def create_machine(
+    payload: MachineCreate,
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> MachineOut:
+    """Create a machine document using Decimal128 for pricing & energy fields.
+
+    TODO(auth): Restrict machine creation to authenticated owner/admin role.
+    """
+    now = utc_now()
+    doc: dict[str, Any] = {
+        "code": payload.code,
+        "label": payload.label.strip(),
+        "machine_type": payload.machine_type.value,
+        "capacity_kg": payload.capacity_kg,
+        "status": MachineStatus.AVAILABLE.value,
+        "supported_temps": [t.value for t in payload.supported_temps],
+        "pricing": payload.pricing.model_dump(),
+        "energy_profile": payload.energy_profile.model_dump(),
+        "current_booking_id": None,
+        "updated_at": now,
+    }
+    try:
+        res = await db.machines.insert_one(prepare_mongo_doc(doc))
+    except DuplicateKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Machine code '{payload.code}' already exists.",
+        ) from exc
+
+    doc["_id"] = res.inserted_id
+    return MachineOut.model_validate(serialize_mongo_doc(doc))
+
+
+@router.patch("/{machine_id}", response_model=MachineOut, summary="Update machine configuration or status")
+async def update_machine(
+    machine_id: str,
+    payload: MachineUpdate,
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> MachineOut:
+    """Partially update a machine document.
+
+    TODO(auth): Guard maintenance/pricing updates behind owner role & audit trail.
+    """
+    try:
+        machine_oid = str_to_object_id(machine_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    updates: dict[str, Any] = {}
+    if payload.label is not None:
+        updates["label"] = payload.label.strip()
+    if payload.status is not None:
+        updates["status"] = payload.status.value
+    if payload.pricing is not None:
+        updates["pricing"] = payload.pricing.model_dump()
+    if payload.energy_profile is not None:
+        updates["energy_profile"] = payload.energy_profile.model_dump()
+
+    if not updates:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one field must be provided for update.",
+        )
+
+    updates["updated_at"] = utc_now()
+    updated_doc = await db.machines.find_one_and_update(
+        {"_id": machine_oid},
+        {"$set": prepare_mongo_doc(updates)},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
+
+    return MachineOut.model_validate(serialize_mongo_doc(updated_doc))

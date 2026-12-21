@@ -1,0 +1,150 @@
+"""Pytest smoke tests for health route, Pydantic schemas, Decimal128 serialization, and pricing."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+import json
+from typing import Any
+
+from bson import ObjectId
+from bson.decimal128 import Decimal128
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
+
+from app.db import get_db_manager
+from app.main import create_app
+from app.schemas import (
+    ALLOWED_BOOKING_TRANSITIONS,
+    BookingStatus,
+    MachineCreate,
+    MachineEnergyProfile,
+    MachinePricing,
+    MachineType,
+    WaterTemperature,
+)
+from app.services.pricing_service import calculate_initial_pricing_snapshot
+from app.services.ws_manager import WebSocketManager
+from app.utils.serializers import (
+    decimal128_to_decimal,
+    decimal_to_decimal128,
+    prepare_mongo_doc,
+    serialize_mongo_doc,
+    utc_now,
+)
+
+
+class _HealthyStubDbManager:
+    """In-memory stub allowing CI smoke tests without requiring a live Mongo/Redis daemon."""
+
+    async def check_mongo_health(self) -> tuple[bool, str | None, bool, str | None]:
+        return True, "rs0", True, None
+
+    async def check_redis_health(self) -> tuple[bool, str | None]:
+        return True, None
+
+
+def test_health_endpoint_ok() -> None:
+    app = create_app()
+    app.state.ws_manager = WebSocketManager()
+    app.dependency_overrides[get_db_manager] = lambda: _HealthyStubDbManager()
+
+    client = TestClient(app)
+    response = client.get("/api/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "laundromat-booking-analytics"
+    assert body["mongo"]["connected"] is True
+    assert body["mongo"]["replica_set"] == "rs0"
+    assert body["mongo"]["is_primary"] is True
+    assert body["redis"]["connected"] is True
+    assert body["websocket"]["active_connections"] == 0
+
+
+def test_decimal_and_decimal128_round_trip() -> None:
+    amount = Decimal("59.50")
+    d128 = decimal_to_decimal128(amount)
+    assert isinstance(d128, Decimal128)
+    assert decimal128_to_decimal(d128) == amount
+
+    with pytest.raises(TypeError):
+        decimal_to_decimal128(59.5)  # type: ignore[arg-type]
+
+
+def test_prepare_and_serialize_mongo_document() -> None:
+    oid = ObjectId()
+    raw_doc: dict[str, Any] = {
+        "_id": oid,
+        "code": "W-10A",
+        "pricing": {"base_price_thb": Decimal("40.00")},
+        "updated_at": utc_now(),
+    }
+
+    bson_doc = prepare_mongo_doc(raw_doc)
+    assert isinstance(bson_doc["pricing"]["base_price_thb"], Decimal128)
+
+    serialized = serialize_mongo_doc(bson_doc)
+    assert serialized["id"] == str(oid)
+    assert "_id" not in serialized
+    assert serialized["pricing"]["base_price_thb"] == Decimal("40.00")
+
+
+def test_machine_schema_rejects_binary_float_for_money() -> None:
+    with pytest.raises(ValidationError):
+        MachinePricing(
+            base_price_thb=40.5,  # type: ignore[arg-type]
+            warm_surcharge_thb=Decimal("10.00"),
+            hot_surcharge_thb=Decimal("20.00"),
+            overtime_per_min_thb=Decimal("2.00"),
+        )
+
+
+def test_machine_create_serializes_decimals_as_fixed_strings() -> None:
+    payload = MachineCreate(
+        code="W-10Z",
+        label="Test Washer 10kg",
+        machine_type=MachineType.WASHER,
+        capacity_kg=10,
+        pricing=MachinePricing(
+            base_price_thb=Decimal("40"),
+            warm_surcharge_thb=Decimal("10.5"),
+            hot_surcharge_thb=Decimal("20"),
+            overtime_per_min_thb=Decimal("2"),
+        ),
+        energy_profile=MachineEnergyProfile(
+            rated_kwh_per_cycle=Decimal("0.85"),
+            water_liters_per_cycle=Decimal("50"),
+            electricity_cost_per_kwh_thb=Decimal("4.5"),
+        ),
+    )
+
+    dumped = json.loads(payload.model_dump_json())
+    assert dumped["pricing"]["base_price_thb"] == "40.00"
+    assert dumped["pricing"]["warm_surcharge_thb"] == "10.50"
+    assert dumped["energy_profile"]["rated_kwh_per_cycle"] == "0.8500"
+    assert dumped["energy_profile"]["electricity_cost_per_kwh_thb"] == "4.5000"
+
+
+def test_pricing_service_decimal_precision_and_transitions() -> None:
+    pricing = MachinePricing(
+        base_price_thb=Decimal("50.00"),
+        warm_surcharge_thb=Decimal("10.00"),
+        hot_surcharge_thb=Decimal("20.00"),
+        overtime_per_min_thb=Decimal("2.50"),
+    )
+    energy = MachineEnergyProfile(
+        rated_kwh_per_cycle=Decimal("0.9500"),
+        water_liters_per_cycle=Decimal("62.0000"),
+        electricity_cost_per_kwh_thb=Decimal("4.5000"),
+    )
+
+    snapshot = calculate_initial_pricing_snapshot(pricing, energy, WaterTemperature.HOT)
+    assert snapshot.base_price_thb == Decimal("50.00")
+    assert snapshot.temp_surcharge_thb == Decimal("20.00")
+    assert snapshot.estimated_energy_cost_thb == Decimal("4.28")
+    assert snapshot.total_thb == Decimal("70.00")
+
+    assert BookingStatus.MOVED_TO_HOLDING in ALLOWED_BOOKING_TRANSITIONS[BookingStatus.WASH_COMPLETED]
+    assert BookingStatus.RUNNING not in ALLOWED_BOOKING_TRANSITIONS[BookingStatus.COMPLETED]
