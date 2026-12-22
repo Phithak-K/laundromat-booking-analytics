@@ -10,6 +10,10 @@ import { CycleCountdown } from "@/components/CycleCountdown";
 import { EmptyState } from "@/components/EmptyState";
 import { HoldCountdown } from "@/components/HoldCountdown";
 import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
+import {
+  ScheduleBookingFields,
+  getDefaultScheduleInputs,
+} from "@/components/ScheduleBookingFields";
 import { ShopFloorBay } from "@/components/ShopFloorBay";
 import { StatusBadge } from "@/components/StatusBadge";
 import {
@@ -20,6 +24,7 @@ import {
   listActiveCycles,
   listBookings,
   listHoldingSlots,
+  listMachineSchedule,
   listMachines,
   logoutCustomer,
   releaseHoldingSlot,
@@ -29,16 +34,25 @@ import {
   transitionBooking,
   unloadMachine,
 } from "@/lib/api";
-import { formatClockTime, formatDateTime, formatThb, parseDecimalDisplay } from "@/lib/format";
+import {
+  formatClockTime,
+  formatDateTime,
+  formatScheduleWindow,
+  formatThb,
+  localDateTimeInputToIso,
+  parseDecimalDisplay,
+} from "@/lib/format";
 import { useLiveUpdates } from "@/lib/useLiveUpdates";
 import type {
   ActiveCycleInfo,
+  BookingMode,
   BookingOut,
   BookingStatus,
   CustomerUserOut,
   CycleTimingMode,
   HoldingSlotOut,
   MachineOut,
+  MachineScheduleSlotOut,
   MachineType,
   PaymentMethod,
   TelemetryRecordOut,
@@ -65,9 +79,18 @@ export default function CustomerBookPage() {
     Record<string, TelemetryRecordOut>
   >({});
   const [filterType, setFilterType] = useState<MachineFilter>("ALL");
+  const [bookingMode, setBookingMode] = useState<BookingMode>("IMMEDIATE");
   const [selectedMachineId, setSelectedMachineId] = useState<string>("");
   const [waterTemp, setWaterTemp] = useState<WaterTemperature>("COLD");
   const [customerAlias, setCustomerAlias] = useState<string>("");
+  const [washStartLocal, setWashStartLocal] = useState<string>(
+    () => getDefaultScheduleInputs(null).washStartLocal
+  );
+  const [pickupLocal, setPickupLocal] = useState<string>(
+    () => getDefaultScheduleInputs(null).pickupLocal
+  );
+  const [scheduleSlots, setScheduleSlots] = useState<MachineScheduleSlotOut[]>([]);
+  const [loadingSchedule, setLoadingSchedule] = useState<boolean>(false);
   const [pinBySlot, setPinBySlot] = useState<Record<string, string>>({});
   const [coinByBooking, setCoinByBooking] = useState<Record<string, number>>({});
   const [payMethodByBooking, setPayMethodByBooking] = useState<Record<string, PaymentMethod>>({});
@@ -155,11 +178,35 @@ export default function CustomerBookPage() {
     [selectedMachineId, currentUser]
   );
 
+  const loadMachineSchedule = useCallback(async (machineId: string) => {
+    if (!machineId) {
+      setScheduleSlots([]);
+      return;
+    }
+    setLoadingSchedule(true);
+    try {
+      const slots = await listMachineSchedule(machineId);
+      setScheduleSlots(slots);
+    } catch {
+      setScheduleSlots([]);
+    } finally {
+      setLoadingSchedule(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (authChecked) {
       void loadData(false);
     }
   }, [authChecked, loadData]);
+
+  useEffect(() => {
+    if (selectedMachineId) {
+      void loadMachineSchedule(selectedMachineId);
+    } else {
+      setScheduleSlots([]);
+    }
+  }, [selectedMachineId, loadMachineSchedule]);
 
   const handleLiveTelemetry = useCallback((record: TelemetryRecordOut) => {
     setLiveTelemetryByMachine((prev) => ({
@@ -171,6 +218,9 @@ export default function CustomerBookPage() {
   const wsStatus = useLiveUpdates(
     () => {
       void loadData(true);
+      if (selectedMachineId) {
+        void loadMachineSchedule(selectedMachineId);
+      }
     },
     ["change_stream"],
     handleLiveTelemetry
@@ -199,6 +249,37 @@ export default function CustomerBookPage() {
       return machine.supported_temps[0] ?? prev;
     });
   }, []);
+
+  const handleChangeBookingMode = useCallback(
+    (nextMode: BookingMode) => {
+      setBookingMode(nextMode);
+      setError(null);
+      if (nextMode === "SCHEDULED") {
+        const current = machines.find((m) => m.id === selectedMachineId);
+        const target =
+          current && current.status !== "OFFLINE" && current.status !== "MAINTENANCE"
+            ? current
+            : machines.find((m) => m.status !== "OFFLINE" && m.status !== "MAINTENANCE") ?? null;
+        if (target && target.id !== selectedMachineId) {
+          handleSelectMachine(target);
+        }
+        const defaults = getDefaultScheduleInputs(target);
+        setWashStartLocal(defaults.washStartLocal);
+        setPickupLocal(defaults.pickupLocal);
+      } else {
+        const current = machines.find((m) => m.id === selectedMachineId);
+        if (!current || current.status !== "AVAILABLE") {
+          const firstAvail = machines.find((m) => m.status === "AVAILABLE") ?? null;
+          if (firstAvail) {
+            handleSelectMachine(firstAvail);
+          } else {
+            setSelectedMachineId("");
+          }
+        }
+      }
+    },
+    [machines, selectedMachineId, handleSelectMachine]
+  );
 
   // Display-only preview matching backend Decimal pricing rules
   const previewBase = selectedMachine ? parseDecimalDisplay(selectedMachine.pricing.base_price_thb) : 0;
@@ -247,6 +328,18 @@ export default function CustomerBookPage() {
     if (!currentUser || !selectedMachineId || !customerAlias.trim()) {
       return;
     }
+
+    let washStartIso: string | null = null;
+    let pickupIso: string | null = null;
+    if (bookingMode === "SCHEDULED") {
+      washStartIso = localDateTimeInputToIso(washStartLocal);
+      pickupIso = localDateTimeInputToIso(pickupLocal);
+      if (!washStartIso || !pickupIso) {
+        setError("กรุณาระบุเวลาเริ่มซักและเวลานัดรับผ้าให้ถูกต้อง");
+        return;
+      }
+    }
+
     setSubmitting(true);
     setError(null);
     setFeedback(null);
@@ -255,11 +348,21 @@ export default function CustomerBookPage() {
         machine_id: selectedMachineId,
         customer_alias: customerAlias.trim(),
         water_temp: waterTemp,
+        booking_mode: bookingMode,
+        wash_start_at: washStartIso,
+        pickup_scheduled_at: pickupIso,
       });
-      setFeedback(
-        `จองคิว ${created.booking_code} สำเร็จ (${formatThb(created.pricing_snapshot.total_thb)}) — ส่งแจ้งเตือนไปยัง ${currentUser.email} แล้ว กรุณา Check-in ภายใน 5 นาที`
-      );
-      setSelectedMachineId("");
+      if (created.booking_mode === "SCHEDULED") {
+        setFeedback(
+          `จองคิวล่วงหน้า ${created.booking_code} สำเร็จ (${formatThb(created.pricing_snapshot.total_thb)}) · ซัก ${formatScheduleWindow(created.wash_start_at, created.wash_end_at)} · นัดรับ ${formatDateTime(created.pickup_scheduled_at)} — ส่งแจ้งเตือนไปยัง ${currentUser.email} แล้ว`
+        );
+        await loadMachineSchedule(selectedMachineId);
+      } else {
+        setFeedback(
+          `จองคิว ${created.booking_code} สำเร็จ (${formatThb(created.pricing_snapshot.total_thb)}) — ส่งแจ้งเตือนไปยัง ${currentUser.email} แล้ว กรุณา Check-in ภายใน 5 นาที`
+        );
+        setSelectedMachineId("");
+      }
       await loadData(true);
     } catch (err: unknown) {
       const msg =
@@ -404,7 +507,7 @@ export default function CustomerBookPage() {
   return (
     <AppShell
       title="จองคิวเครื่องซัก / อบผ้า"
-      subtitle="จองถือคิว 5 นาทีด้วย Redis TTL Lock + พรีวิวราคาก่อนยืนยัน + ควบคุมสถานะครบ Flow"
+      subtitle="เลือกจองใช้ทันที (ล็อก 5 นาที) หรือจองล่วงหน้าพร้อมแยกเวลารับผ้า + แจ้งเตือนทางอีเมล"
       maxWidthClass="max-w-md"
     >
       {loading ? (
@@ -467,11 +570,45 @@ export default function CustomerBookPage() {
             </div>
           ) : null}
 
+          {/* Booking Mode Selector (Immediate vs Scheduled with Separate Pickup) */}
+          <section className="sf-glass rounded-2xl p-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleChangeBookingMode("IMMEDIATE")}
+                className={`rounded-xl px-3 py-2.5 text-left transition ${
+                  bookingMode === "IMMEDIATE"
+                    ? "border border-cyan-400/45 bg-cyan-500/18 text-white shadow-xs"
+                    : "border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                }`}
+              >
+                <p className="text-xs font-bold">จองใช้ทันที</p>
+                <p className="mt-0.5 text-[10px] opacity-80">ล็อกเครื่องว่าง 5 นาที (Redis TTL)</p>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeBookingMode("SCHEDULED")}
+                className={`rounded-xl px-3 py-2.5 text-left transition ${
+                  bookingMode === "SCHEDULED"
+                    ? "border border-indigo-400/50 bg-indigo-500/20 text-white shadow-xs"
+                    : "border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                }`}
+              >
+                <p className="text-xs font-bold">จองล่วงหน้า + แยกเวลารับ</p>
+                <p className="mt-0.5 text-[10px] opacity-80">เลือกเวลาซัก &amp; นัดรับทีหลังได้</p>
+              </button>
+            </div>
+          </section>
+
           {/* Machine List + Type Filter */}
           <section className="space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold text-white">1. เลือกเครื่องที่ว่าง</h2>
+                <h2 className="text-sm font-bold text-white">
+                  {bookingMode === "SCHEDULED"
+                    ? "1. เลือกตู้ที่ต้องการจองล่วงหน้า"
+                    : "1. เลือกเครื่องที่ว่าง"}
+                </h2>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${
                     wsStatus === "connected"
@@ -519,6 +656,12 @@ export default function CustomerBookPage() {
               ))}
             </div>
 
+            {bookingMode === "SCHEDULED" ? (
+              <p className="text-[11px] text-indigo-200/85">
+                โหมดจองล่วงหน้า: เลือกได้ทุกตู้ที่เปิดให้บริการ (แม้กำลังปั่นอยู่ตอนนี้) ระบบจะเช็กกันช่วงเวลาซ้อนทับให้อัตโนมัติ
+              </p>
+            ) : null}
+
             {visibleMachines.length === 0 ? (
               <EmptyState
                 title="ไม่พบเครื่องในหมวดนี้"
@@ -529,7 +672,7 @@ export default function CustomerBookPage() {
                 machines={machines}
                 filterType={filterType}
                 selectedMachineId={selectedMachineId}
-                selectableOnlyAvailable
+                selectableOnlyAvailable={bookingMode === "IMMEDIATE"}
                 compactLayout
                 telemetryByMachine={liveTelemetryByMachine}
                 onSelectMachine={handleSelectMachine}
@@ -555,7 +698,11 @@ export default function CustomerBookPage() {
                 onSubmit={(e) => void handleSubmit(e)}
                 className="sf-glass-elevated space-y-4 rounded-2xl p-4"
               >
-                <h2 className="text-sm font-bold text-white">2. ยืนยันการจอง (ล็อกคิว 5 นาที + แจ้งเตือนเมล)</h2>
+                <h2 className="text-sm font-bold text-white">
+                  {bookingMode === "SCHEDULED"
+                    ? "2. กำหนดเวลาซัก & เวลานัดรับผ้า (กันคิวซ้อนอัตโนมัติ)"
+                    : "2. ยืนยันการจอง (ล็อกคิว 5 นาที + แจ้งเตือนเมล)"}
+                </h2>
 
             <div>
               <label htmlFor="customer-alias" className="block text-xs font-semibold text-slate-300">
@@ -612,6 +759,18 @@ export default function CustomerBookPage() {
               </div>
             </div>
 
+            {bookingMode === "SCHEDULED" ? (
+              <ScheduleBookingFields
+                machine={selectedMachine}
+                scheduleSlots={scheduleSlots}
+                loadingSchedule={loadingSchedule}
+                washStartLocal={washStartLocal}
+                pickupLocal={pickupLocal}
+                onChangeWashStartLocal={setWashStartLocal}
+                onChangePickupLocal={setPickupLocal}
+              />
+            ) : null}
+
             {selectedMachine ? (
               <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 text-xs tabular-nums">
                 <div className="flex justify-between text-slate-400">
@@ -636,7 +795,11 @@ export default function CustomerBookPage() {
               disabled={submitting || !selectedMachineId || !customerAlias.trim()}
               className="w-full rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 px-4 py-3 text-sm font-semibold text-white shadow-[0_8px_24px_-6px_rgba(34,211,238,0.55)] transition hover:from-cyan-400 hover:to-indigo-400 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {submitting ? "กำลังล็อกคิวผ่าน Redis + MongoDB..." : "จองคิว (ล็อกเครื่อง 5 นาที)"}
+              {submitting
+                ? "กำลังตรวจสอบคิวซ้อน & บันทึกลง MongoDB..."
+                : bookingMode === "SCHEDULED"
+                  ? "ยืนยันจองเวลาล่วงหน้า + แยกเวลารับผ้า"
+                  : "จองคิว (ล็อกเครื่อง 5 นาที)"}
             </button>
           </form>
 
@@ -665,9 +828,16 @@ export default function CustomerBookPage() {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div>
-                          <p className="font-mono text-sm font-bold text-white">
-                            {booking.booking_code}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-mono text-sm font-bold text-white">
+                              {booking.booking_code}
+                            </p>
+                            {booking.booking_mode === "SCHEDULED" ? (
+                              <span className="rounded-full border border-indigo-400/40 bg-indigo-500/18 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+                                จองล่วงหน้า
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="mt-0.5 text-xs text-slate-400">
                             <span className="font-semibold text-slate-200">
                               {booking.machine_code}
@@ -678,8 +848,41 @@ export default function CustomerBookPage() {
                         <StatusBadge status={booking.status} />
                       </div>
 
+                      {booking.wash_start_at && booking.wash_end_at ? (
+                        <div className="mt-2.5 space-y-1 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] tabular-nums">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-400">ช่วงเวลาซัก:</span>
+                            <span className="font-semibold text-cyan-200">
+                              {formatScheduleWindow(booking.wash_start_at, booking.wash_end_at)}
+                            </span>
+                          </div>
+                          {booking.pickup_scheduled_at ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-400">เวลานัดรับผ้า:</span>
+                              <span className="font-semibold text-violet-200">
+                                {formatDateTime(booking.pickup_scheduled_at)}
+                              </span>
+                            </div>
+                          ) : null}
+                          {booking.auto_hold_after_wash ? (
+                            <p className="pt-1 text-[10px] font-semibold text-violet-300">
+                              ✓ ฝากพักผ้าฟรีอัตโนมัติ (BASKET/LOCKER ไม่มีค่าปรับล่วงเวลา)
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : null}
+
                       {booking.status === "RESERVED" ? (
-                        <HoldCountdown expiresAt={booking.hold_expires_at} />
+                        booking.booking_mode === "SCHEDULED" ? (
+                          <div className="mt-2.5 rounded-xl border border-indigo-400/30 bg-indigo-500/12 px-3 py-2 text-[11px] tabular-nums text-indigo-200">
+                            คิวล่วงหน้า — กรุณา Check-in หน้าร้านก่อน{" "}
+                            <strong className="text-white">
+                              {formatDateTime(booking.hold_expires_at)}
+                            </strong>
+                          </div>
+                        ) : (
+                          <HoldCountdown expiresAt={booking.hold_expires_at} />
+                        )
                       ) : null}
 
                       {/* State-based actions */}

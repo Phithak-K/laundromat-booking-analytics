@@ -126,10 +126,14 @@ function ZoneSection({
       {/* Physical Bay Floor Row */}
       <div className={`grid gap-3 ${gridClass}`}>
         {machines.map((machine) => {
+          const isOperational =
+            machine.status !== "OFFLINE" && machine.status !== "MAINTENANCE";
           const isAvailable = machine.status === "AVAILABLE";
           const isSelected = machine.id === selectedMachineId;
           const interactive = Boolean(onSelectMachine);
-          const disabled = Boolean(selectableOnlyAvailable && !isAvailable);
+          const disabled = Boolean(
+            interactive && (!isOperational || (selectableOnlyAvailable && !isAvailable))
+          );
           const live = telemetryByMachine?.[machine.id];
           const motion = resolveBayMotion(machine, live);
 

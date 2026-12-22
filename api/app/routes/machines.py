@@ -13,6 +13,7 @@ from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
     MachineCreate,
     MachineOut,
+    MachineScheduleSlotOut,
     MachineStatus,
     MachineType,
     MachineUnloadResponse,
@@ -134,6 +135,22 @@ async def update_machine(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
 
     return MachineOut.model_validate(serialize_mongo_doc(updated_doc))
+
+
+@router.get(
+    "/{machine_id}/schedule",
+    response_model=list[MachineScheduleSlotOut],
+    summary="List upcoming active reserved/scheduled time slots on a machine",
+)
+async def get_machine_schedule(
+    machine_id: str,
+    db_manager: DatabaseManager = Depends(get_db_manager),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> list[MachineScheduleSlotOut]:
+    try:
+        return await booking_service.list_machine_schedule(db, db_manager.redis, machine_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.post(

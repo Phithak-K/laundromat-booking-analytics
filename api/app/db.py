@@ -119,6 +119,7 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "machine_id": {"bsonType": "objectId"},
             "machine_code": {"bsonType": "string"},
             "customer_alias": {"bsonType": "string", "minLength": 2, "maxLength": 60},
+            "booking_mode": {"enum": ["IMMEDIATE", "SCHEDULED"]},
             "water_temp": {"enum": ["COLD", "WARM", "HOT"]},
             "status": {
                 "enum": [
@@ -399,10 +400,21 @@ class DatabaseManager:
             [("status", ASCENDING), ("created_at", DESCENDING)],
             name="idx_bookings_status_created",
         )
-        # Non-unique partial index: speeds up active-queue lookups while allowing future non-overlapping slots
+        # Non-unique partial index: speeds up active-queue lookups while allowing non-overlapping slots
         await self.db.bookings.create_index(
             [("machine_id", ASCENDING), ("created_at", DESCENDING)],
             **ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC,
+        )
+        # Time-range schedule index for fast IXSCAN overlap checks (paired with Redis lock + transaction)
+        await self.db.bookings.create_index(
+            [
+                ("machine_id", ASCENDING),
+                ("wash_start_at", ASCENDING),
+                ("wash_end_at", ASCENDING),
+            ],
+            name="idx_bookings_machine_schedule",
+            unique=False,
+            partialFilterExpression=ACTIVE_BOOKINGS_PARTIAL_FILTER,
         )
         await self.db.bookings.create_index(
             [("hold_expires_at", ASCENDING)],

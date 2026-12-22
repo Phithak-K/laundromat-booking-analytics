@@ -188,7 +188,45 @@ def notify_booking_reserved(
     water_temp: str,
     total_thb: str,
     hold_expires_at: datetime | None,
+    booking_mode: str = "IMMEDIATE",
+    wash_start_at: datetime | None = None,
+    wash_end_at: datetime | None = None,
+    pickup_scheduled_at: datetime | None = None,
+    auto_hold_after_wash: bool = False,
 ) -> None:
+    if booking_mode == "SCHEDULED" and wash_start_at is not None and wash_end_at is not None:
+        start_txt = _fmt_bkk(wash_start_at)
+        end_txt = _fmt_bkk(wash_end_at)
+        pickup_txt = _fmt_bkk(pickup_scheduled_at or wash_end_at)
+        subject = f"[SpinFlow] ยืนยันจองล่วงหน้า {booking_code} — ตู้ {machine_code} ({start_txt})"
+        lines = [
+            f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
+            f"ระบบบันทึกคิวจองล่วงหน้าสำหรับตู้ <strong>{machine_code}</strong> (อุณหภูมิ <strong>{water_temp}</strong>) เรียบร้อยแล้ว",
+            f"ช่วงเวลาซัก/อบ: <strong>{start_txt} → {end_txt}</strong>",
+            f"เวลานัดรับผ้า: <strong>{pickup_txt}</strong>",
+            f"ยอดค่าบริการ: <strong>฿{total_thb}</strong> (ไม่มีค่าปรับล่วงเวลา)",
+        ]
+        if auto_hold_after_wash:
+            lines.append(
+                "หมายเหตุ: เนื่องจากเวลานัดรับผ้าห่างจากเวลาซักเสร็จเกิน 15 นาที เมื่อซักเสร็จพนักงานจะช่วยย้ายผ้าพักไว้ในตะกร้า/ตู้ล็อกเกอร์ให้ฟรี และส่งแจ้งเตือนช่องพัก/PIN ทางอีเมลนี้ทันทีครับ"
+            )
+        plain = (
+            f"จองล่วงหน้า {booking_code} ตู้ {machine_code} ({water_temp}) ซัก {start_txt} - {end_txt} "
+            f"นัดรับผ้า {pickup_txt} ยอด ฿{total_thb}"
+        )
+        dispatch_email_background(
+            to_email=to_email,
+            subject=subject,
+            plain_text=plain,
+            html_body=_build_branded_html(
+                "ยืนยันคิวจองเวลาล่วงหน้าสำเร็จ!",
+                "SCHEDULED BOOKING",
+                lines,
+                highlight=f"{booking_code} · {machine_code} · นัดรับ {pickup_txt}",
+            ),
+        )
+        return
+
     subject = f"[SpinFlow] ยืนยันจองคิว {booking_code} — ตู้ {machine_code} (ล็อก 5 นาที)"
     exp_text = _fmt_bkk(hold_expires_at)
     lines = [

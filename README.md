@@ -2,7 +2,7 @@
 
 ระบบเว็บจัดการร้านสะดวกซักอัจฉริยะ (Smart Laundromat) ที่รวม **การจองคิวล็อกเวลา 5 นาที**, **ระบบคืนเครื่องแบบ Graceful Turnover (`BASKET` / `LOCKER`)**, **ตัวจำลองเครื่องซัก IoT (Auto-Cycle Telemetry Simulator)** และ **แดชบอร์ดวิเคราะห์ต้นทุนและพยากรณ์เชิงสถิติด้วย NoSQL** — พัฒนาด้วย **MongoDB 8 (Single-Node Replica Set + Time-Series + `$jsonSchema`)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)** และ **Next.js (App Router + Strict TypeScript + Tailwind CSS)**
 
-> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม **Customer Login (MongoDB `users` + Redis Session Revocation)** + **แจ้งเตือนอีเมลอัตโนมัติ (SMTP — `SpinFlow Smart Laundromat`)**, **Live OpenWeatherMap API + Redis 15-min Cache**, Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), **Owner Passcode Guard (`X-Owner-Passcode`)**, ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 26 unit/workflow tests ผ่านครบ)
+> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม **จองเวลาล่วงหน้าแยกเวลารับผ้า (`IMMEDIATE` / `SCHEDULED` + `wash_start_at` / `wash_end_at` / `pickup_scheduled_at` + กันช่วงเวลาซ้อนทับด้วย Redis Mutex + MongoDB Transaction + `idx_bookings_machine_schedule`)**, **Customer Login (MongoDB `users` + Redis Session Revocation)** + **แจ้งเตือนอีเมลอัตโนมัติ (SMTP — `SpinFlow Smart Laundromat`)**, **Live OpenWeatherMap API + Redis 15-min Cache**, Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), **Owner Passcode Guard (`X-Owner-Passcode`)**, ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 27 unit/workflow tests ผ่านครบ)
 
 ---
 
@@ -92,11 +92,16 @@ erDiagram
         ObjectId machine_id FK
         string machine_code "Denormalized"
         string customer_alias
+        string booking_mode "IMMEDIATE | SCHEDULED"
         string water_temp "COLD | WARM | HOT"
         string status
         object pricing_snapshot "Tier-1 Estimated Decimal128"
         object actual_cost "Tier-2 Actual Telemetry + Water"
         string holding_slot_code
+        datetime wash_start_at "Scheduled / actual wash start"
+        datetime wash_end_at "Scheduled / expected wash end"
+        datetime pickup_scheduled_at "Separate customer pickup time"
+        bool auto_hold_after_wash "Graceful Turnover flag (>15m)"
         datetime hold_expires_at
         datetime started_at
         datetime wash_completed_at
@@ -256,9 +261,11 @@ npm run dev
 
 ## ข้อควรพิจารณาด้าน NoSQL & Trade-offs (Design Decisions)
 
-- **การกันจองซ้อน (Double-Booking Prevention) — ทำไม Compound Index อย่างเดียวไม่พอ:**
-  - Compound Index (เช่น `(machine_id, status)` หรือในเฟสขยายแบบช่วงเวลา `(machine_id, wash_start_at, wash_end_at)`) ช่วยเร่งความเร็วในการค้นหา (`IXSCAN`) แต่ **ไม่สามารถบังคับความเป็นเอกลักษณ์แบบช่วงเวลาทับซ้อน (Time-Range Uniqueness)** ได้ด้วยตัวมันเอง
-  - **Trade-off ที่เลือกใช้:** ใช้ **Redis `SET NX EX` TTL Lock** เป็นด่านหน้าเพื่อกัน Race Condition แบบความหน่วงต่ำ (และหมดอายุอัตโนมัติใน 5 นาทีหากลูกค้าไม่มาเช็กอิน) ควบคู่กับ **Atomic `find_one_and_update` / MongoDB Multi-Document Transaction** บน Replica Set `rs0` เป็นด่านยืนยันความถูกต้องระดับฐานข้อมูล
+- **การกันจองซ้อน (Double-Booking Prevention) และจองเวลาล่วงหน้าแยกเวลารับผ้า — ทำไม Compound Index อย่างเดียวไม่พอ:**
+  - Compound Index แบบ Partial (`idx_bookings_machine_schedule` บน `(machine_id, wash_start_at, wash_end_at)` ด้วย `partialFilterExpression: { status: { $in: [...] } }`) ช่วยเร่งความเร็วในการค้นหา (`IXSCAN`) แต่ **ไม่สามารถบังคับความเป็นเอกลักษณ์แบบช่วงเวลาทับซ้อน (Time-Range Uniqueness)** ได้ด้วยตัวมันเอง
+  - **Trade-off ที่เลือกใช้:**
+    - โหมด **`IMMEDIATE`** (จองใช้ทันที): ใช้ **Redis `SET hold:machine:{id} NX EX 300`** เป็นด่านหน้ากัน Race Condition ควบคู่กับ **Atomic `find_one_and_update`** บน `machines` + ตรวจสอบไม่ให้ชนคิว `SCHEDULED` ที่กำลังจะเริ่ม
+    - โหมด **`SCHEDULED`** (จองล่วงหน้า + แยกเวลารับผ้า `pickup_scheduled_at` สูงสุด +24 ชม.): ใช้ **Redis per-machine schedule mutex (`SET lock:schedule:{id} NX EX 10`)** คู่กับ **MongoDB Multi-Document Transaction** ตรวจ overlap `[wash_start_at, wash_end_at]` พร้อมเว้น turnover buffer 5 นาที (ดูตารางคิวของแต่ละตู้ผ่าน `GET /api/machines/{id}/schedule`) โดยไม่ล็อกตัวเครื่องล่วงหน้าจนกว่าลูกค้าจะมากด `CHECKED_IN` และหากนัดรับผ้าช้ากว่าเวลาซักเสร็จเกิน Grace Period (15 นาที) ระบบจะติดธง `auto_hold_after_wash: true` แจ้งพนักงานบน `/owner` ให้ย้ายเข้า `BASKET`/`LOCKER` โดยไม่มีค่าปรับล่วงเวลา
 - **Polymorphic Document ใน `holding_slots` ด้วยแนวคิด Graceful Turnover (`BASKET` และ `LOCKER` — ไม่มีค่าปรับล่วงเวลา):**
   - แทนที่จะคิดค่าปรับล่วงเวลา (Overtime Fee) หลังสถานะ `WASH_COMPLETED` ระบบให้ **Grace Period 15 นาที** (`HOLDING_GRACE_PERIOD_MINUTES`) หากลูกค้ายังไม่มารับผ้า สามารถย้ายผ้าไปเก็บยัง `holding_slots` เพื่อให้เครื่องซัก/อบกลับสู่สถานะ `AVAILABLE` ทันทีโดยไม่เก็บค่าปรับเพิ่ม
   - `BASKET` (ค่าเริ่มต้นสำหรับเดโม): เก็บเฉพาะฟิลด์พื้นฐาน (`slot_code`, `slot_type`, `zone`, `status`, `current_booking_id`, `customer_alias`, `occupied_since`, `updated_at`) โดยไม่สร้างฟิลด์ PIN

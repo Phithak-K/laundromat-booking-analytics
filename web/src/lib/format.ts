@@ -21,6 +21,19 @@ const clockTimeFormatter = new Intl.DateTimeFormat("th-TH", {
   timeZone: "Asia/Bangkok",
 });
 
+const shortTimeFormatter = new Intl.DateTimeFormat("th-TH", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+  timeZone: "Asia/Bangkok",
+});
+
+const shortDateFormatter = new Intl.DateTimeFormat("th-TH", {
+  day: "numeric",
+  month: "short",
+  timeZone: "Asia/Bangkok",
+});
+
 /**
  * Parse a backend decimal string safely into a display number.
  * Note: All authoritative financial math is executed on the backend with Python Decimal / MongoDB Decimal128.
@@ -58,6 +71,55 @@ export function formatClockTime(iso: IsoDateString | null | undefined): string {
     return iso;
   }
   return clockTimeFormatter.format(date);
+}
+
+export function formatShortTime(iso: IsoDateString | null | undefined): string {
+  if (!iso) {
+    return "--:--";
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  return shortTimeFormatter.format(date);
+}
+
+export function formatScheduleWindow(
+  startIso: IsoDateString | null | undefined,
+  endIso: IsoDateString | null | undefined
+): string {
+  if (!startIso || !endIso) {
+    return "—";
+  }
+  const start = new Date(startIso);
+  const end = new Date(endIso);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return `${startIso} – ${endIso}`;
+  }
+  const startDate = shortDateFormatter.format(start);
+  const endDate = shortDateFormatter.format(end);
+  const startTime = shortTimeFormatter.format(start);
+  const endTime = shortTimeFormatter.format(end);
+  if (startDate === endDate) {
+    return `${startDate} ${startTime}–${endTime} น.`;
+  }
+  return `${startDate} ${startTime} – ${endDate} ${endTime} น.`;
+}
+
+export function toLocalDateTimeInputValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function localDateTimeInputToIso(value: string): string | null {
+  if (!value.trim()) {
+    return null;
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  return parsed.toISOString();
 }
 
 export function formatDurationMmSs(totalSeconds: number): string {

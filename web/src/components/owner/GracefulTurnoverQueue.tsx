@@ -46,13 +46,34 @@ export function GracefulTurnoverQueue({
               className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#09090f]/70 p-3.5"
             >
               <div>
-                <p className="font-mono text-sm font-bold text-white">
-                  {booking.booking_code} ·{" "}
-                  <span className="text-cyan-300">{booking.machine_code}</span>
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-mono text-sm font-bold text-white">
+                    {booking.booking_code} ·{" "}
+                    <span className="text-cyan-300">{booking.machine_code}</span>
+                  </p>
+                  {booking.booking_mode === "SCHEDULED" ? (
+                    <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+                      จองล่วงหน้า
+                    </span>
+                  ) : null}
+                  {booking.auto_hold_after_wash ? (
+                    <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                      ลูกค้านัดรับทีหลัง · แนะนำย้ายเข้าพักผ้า
+                    </span>
+                  ) : null}
+                </div>
                 <p className="mt-0.5 text-xs tabular-nums text-slate-400">
                   ลูกค้า: {booking.customer_alias} · ซักเสร็จเมื่อ{" "}
                   {formatDateTime(booking.wash_completed_at ?? booking.updated_at)}
+                  {booking.pickup_scheduled_at ? (
+                    <>
+                      {" "}
+                      · นัดรับผ้า:{" "}
+                      <span className="font-semibold text-violet-200">
+                        {formatDateTime(booking.pickup_scheduled_at)}
+                      </span>
+                    </>
+                  ) : null}
                 </p>
               </div>
 

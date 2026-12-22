@@ -17,6 +17,7 @@ import pytest
 from app.db import COLLECTION_JSON_SCHEMAS, CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION, USERS_COLLECTION
 from app.schemas import (
     BookingCreate,
+    BookingMode,
     BookingStatus,
     BookingTransitionRequest,
     HoldingSlotAssignRequest,
@@ -42,7 +43,13 @@ def _matches_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
         val = doc.get(key)
         if isinstance(cond, dict):
             for op, target in cond.items():
-                if op == "$lte":
+                if op == "$lt":
+                    if val is None or not (val < target):
+                        return False
+                elif op == "$gt":
+                    if val is None or not (val > target):
+                        return False
+                elif op == "$lte":
                     if val is None or not (val <= target):
                         return False
                 elif op == "$gte":
@@ -532,3 +539,156 @@ async def test_cycle_count_atomic_inc_and_graceful_turnover_transactions() -> No
     )
     assert basket_release.slot.status == HoldingSlotStatus.EMPTY
     assert basket_release.completed_booking_id == booking2.id
+
+
+@pytest.mark.asyncio
+async def test_scheduled_booking_separate_pickup_and_overlap_prevention() -> None:
+    """Verify scheduled advance bookings, separate pickup times, overlap 409 guard, and check-in claim."""
+    machine = _sample_machine_doc()
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+    redis_fake = _FakeRedis()
+
+    now = utc_now()
+    slot1_start = now + timedelta(hours=2)
+    slot1_pickup = now + timedelta(hours=4)
+
+    # 1) Create scheduled booking with separate pickup (>15m after wash end -> auto_hold_after_wash=True)
+    scheduled_1 = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(
+            machine_id=machine_id,
+            customer_alias="NongView",
+            water_temp=WaterTemperature.WARM,
+            booking_mode=BookingMode.SCHEDULED,
+            wash_start_at=slot1_start,
+            pickup_scheduled_at=slot1_pickup,
+        ),
+    )
+    assert scheduled_1.booking_mode == BookingMode.SCHEDULED
+    assert scheduled_1.wash_start_at == slot1_start
+    assert scheduled_1.wash_end_at == slot1_start + timedelta(minutes=30)
+    assert scheduled_1.pickup_scheduled_at == slot1_pickup
+    assert scheduled_1.auto_hold_after_wash is True
+    # Physical machine remains AVAILABLE until the scheduled customer actually checks in
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+    assert db.client.last_session is not None
+    assert db.client.last_session.txn_committed == 1
+    assert booking_service.schedule_lock_key(machine_id) not in redis_fake.store
+
+    # 2) Overlapping booking (+2h15m overlaps +2h00m..+2h30m) -> 409 Conflict
+    with pytest.raises(HTTPException) as overlap_exc:
+        await booking_service.create_booking(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            BookingCreate(
+                machine_id=machine_id,
+                customer_alias="OverlapUser",
+                water_temp=WaterTemperature.COLD,
+                booking_mode=BookingMode.SCHEDULED,
+                wash_start_at=now + timedelta(hours=2, minutes=15),
+            ),
+        )
+    assert overlap_exc.value.status_code == 409
+    assert db.client.last_session.txn_aborted == 1
+
+    # 3) Too close within 5-minute turnover buffer (+2h32m) -> 409 Conflict
+    with pytest.raises(HTTPException) as buffer_exc:
+        await booking_service.create_booking(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            BookingCreate(
+                machine_id=machine_id,
+                customer_alias="BufferUser",
+                water_temp=WaterTemperature.COLD,
+                booking_mode=BookingMode.SCHEDULED,
+                wash_start_at=now + timedelta(hours=2, minutes=32),
+            ),
+        )
+    assert buffer_exc.value.status_code == 409
+
+    # 4) Non-overlapping slot (+2h40m, immediate pickup) -> succeeds & schedule returns 2 sorted slots
+    slot2_start = now + timedelta(hours=2, minutes=40)
+    scheduled_2 = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(
+            machine_id=machine_id,
+            customer_alias="LaterUser",
+            water_temp=WaterTemperature.COLD,
+            booking_mode=BookingMode.SCHEDULED,
+            wash_start_at=slot2_start,
+            pickup_scheduled_at=slot2_start + timedelta(minutes=30),
+        ),
+    )
+    assert scheduled_2.auto_hold_after_wash is False
+
+    slots = await booking_service.list_machine_schedule(db, redis_fake, machine_id)  # type: ignore[arg-type]
+    assert len(slots) == 2
+    assert slots[0].booking_code == scheduled_1.booking_code
+    assert slots[1].booking_code == scheduled_2.booking_code
+
+    # 5) Pickup earlier than wash_end_at -> 422 Unprocessable Entity
+    with pytest.raises(HTTPException) as early_pickup_exc:
+        await booking_service.create_booking(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            BookingCreate(
+                machine_id=machine_id,
+                customer_alias="EarlyPickup",
+                water_temp=WaterTemperature.COLD,
+                booking_mode=BookingMode.SCHEDULED,
+                wash_start_at=now + timedelta(hours=5),
+                pickup_scheduled_at=now + timedelta(hours=5, minutes=10),
+            ),
+        )
+    assert early_pickup_exc.value.status_code == 422
+
+    # 6) Imminent scheduled slot (+15m) blocks IMMEDIATE booking & rolls back machine + Redis cleanly
+    imminent = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(
+            machine_id=machine_id,
+            customer_alias="SoonUser",
+            water_temp=WaterTemperature.COLD,
+            booking_mode=BookingMode.SCHEDULED,
+            wash_start_at=now + timedelta(minutes=15),
+        ),
+    )
+    with pytest.raises(HTTPException) as imm_conflict:
+        await booking_service.create_booking(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            BookingCreate(
+                machine_id=machine_id,
+                customer_alias="WalkInUser",
+                water_temp=WaterTemperature.COLD,
+                booking_mode=BookingMode.IMMEDIATE,
+            ),
+        )
+    assert imm_conflict.value.status_code == 409
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+    assert booking_service.hold_lock_key(machine_id) not in redis_fake.store
+
+    # 7) Checking in on a SCHEDULED booking atomically claims the AVAILABLE machine
+    checked_in = await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        imminent.id,
+        BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN),
+    )
+    assert checked_in.status == BookingStatus.CHECKED_IN
+    assert db.machines.docs[0]["status"] == MachineStatus.RESERVED.value
+    assert str(db.machines.docs[0]["current_booking_id"]) == imminent.id
+
+    # Cancelling a different future SCHEDULED booking must NOT release the claimed machine
+    await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        scheduled_2.id,
+        BookingTransitionRequest(target_status=BookingStatus.CANCELLED),
+    )
+    assert db.machines.docs[0]["status"] == MachineStatus.RESERVED.value
+    assert str(db.machines.docs[0]["current_booking_id"]) == imminent.id

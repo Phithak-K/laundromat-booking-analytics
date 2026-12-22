@@ -18,13 +18,14 @@ import secrets
 from typing import Any
 
 from fastapi import HTTPException, status
-from pymongo import DESCENDING, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 import redis.asyncio as aioredis
 
 from app.schemas import (
     ALLOWED_BOOKING_TRANSITIONS,
     BookingCreate,
+    BookingMode,
     BookingOut,
     BookingStatus,
     BookingTransitionRequest,
@@ -34,7 +35,9 @@ from app.schemas import (
     HoldingSlotAssignRequest,
     MachineEnergyProfile,
     MachinePricing,
+    MachineScheduleSlotOut,
     MachineStatus,
+    MachineType,
     PaymentMethod,
     WaterTemperature,
     WeatherCondition,
@@ -44,8 +47,10 @@ from app.services.pricing_service import (
     calculate_initial_pricing_snapshot,
     reconcile_actual_cost,
 )
+from app.services.settings_service import BANGKOK_TZ
 from app.utils.serializers import (
     decimal128_to_decimal,
+    ensure_utc,
     object_id_to_str,
     prepare_mongo_doc,
     serialize_mongo_doc,
@@ -55,10 +60,97 @@ from app.utils.serializers import (
 
 logger = logging.getLogger(__name__)
 
+# Turnover buffer between consecutive scheduled time windows on the same machine
+SCHEDULE_TURNOVER_BUFFER_MINUTES = 5
+SCHEDULE_LATE_ARRIVAL_GRACE_MINUTES = 10
+OVERLAP_BLOCKING_STATUSES: list[str] = [
+    BookingStatus.RESERVED.value,
+    BookingStatus.CHECKED_IN.value,
+    BookingStatus.RUNNING.value,
+]
+
 
 def hold_lock_key(machine_id: str) -> str:
     """Canonical Redis key for a machine's 5-minute reservation hold lock."""
     return f"hold:machine:{machine_id}"
+
+
+def schedule_lock_key(machine_id: str) -> str:
+    """Short-lived Redis mutex serializing overlapping schedule checks per machine."""
+    return f"lock:schedule:{machine_id}"
+
+
+def _format_bkk_window(start_dt: datetime, end_dt: datetime) -> str:
+    s_bkk = ensure_utc(start_dt).astimezone(BANGKOK_TZ)
+    e_bkk = ensure_utc(end_dt).astimezone(BANGKOK_TZ)
+    if s_bkk.date() == e_bkk.date():
+        return f"{s_bkk.strftime('%d/%m %H:%M')}–{e_bkk.strftime('%H:%M')} น."
+    return f"{s_bkk.strftime('%d/%m %H:%M')}–{e_bkk.strftime('%d/%m %H:%M')} น."
+
+
+async def _find_overlapping_booking(
+    db: AsyncDatabase[dict[str, Any]],
+    machine_oid: Any,
+    wash_start_at: datetime,
+    wash_end_at: datetime,
+    *,
+    session: Any = None,
+) -> dict[str, Any] | None:
+    """Detect any active booking whose `[wash_start_at, wash_end_at]` overlaps (with 5-min turnover buffer)."""
+    buffered_start = ensure_utc(wash_start_at) - timedelta(minutes=SCHEDULE_TURNOVER_BUFFER_MINUTES)
+    buffered_end = ensure_utc(wash_end_at) + timedelta(minutes=SCHEDULE_TURNOVER_BUFFER_MINUTES)
+    return await db.bookings.find_one(
+        {
+            "machine_id": machine_oid,
+            "status": {"$in": OVERLAP_BLOCKING_STATUSES},
+            "wash_start_at": {"$lt": buffered_end},
+            "wash_end_at": {"$gt": buffered_start},
+        },
+        session=session,
+    )
+
+
+async def list_machine_schedule(
+    db: AsyncDatabase[dict[str, Any]],
+    redis_client: aioredis.Redis | None,
+    machine_id: str,
+) -> list[MachineScheduleSlotOut]:
+    """Return upcoming active time slots on a specific machine ordered chronologically."""
+    await expire_stale_holds(db, redis_client)
+    machine_oid = str_to_object_id(machine_id)
+    now = utc_now()
+    cursor = (
+        db.bookings.find(
+            {
+                "machine_id": machine_oid,
+                "status": {"$in": OVERLAP_BLOCKING_STATUSES},
+                "wash_end_at": {"$gt": now},
+            }
+        )
+        .sort("wash_start_at", ASCENDING)
+        .limit(50)
+    )
+    docs = await cursor.to_list(length=50)
+    slots: list[MachineScheduleSlotOut] = []
+    for doc in docs:
+        if doc.get("wash_start_at") is None or doc.get("wash_end_at") is None:
+            continue
+        ser = serialize_mongo_doc(doc)
+        slots.append(
+            MachineScheduleSlotOut(
+                booking_id=ser["id"],
+                booking_code=ser["booking_code"],
+                machine_code=ser["machine_code"],
+                booking_mode=BookingMode(ser.get("booking_mode", BookingMode.IMMEDIATE.value)),
+                status=BookingStatus(ser["status"]),
+                water_temp=WaterTemperature(ser["water_temp"]),
+                wash_start_at=ser["wash_start_at"],
+                wash_end_at=ser["wash_end_at"],
+                pickup_scheduled_at=ser.get("pickup_scheduled_at"),
+                auto_hold_after_wash=bool(ser.get("auto_hold_after_wash", False)),
+            )
+        )
+    return slots
 
 
 async def _release_redis_hold(redis_client: aioredis.Redis | None, machine_id: str) -> None:
@@ -125,7 +217,8 @@ async def expire_stale_holds(
         if machine_res.modified_count > 0:
             released_machine_ids.append(machine_id_str)
 
-        await _release_redis_hold(redis_client, machine_id_str)
+        if booking.get("booking_mode") != BookingMode.SCHEDULED.value:
+            await _release_redis_hold(redis_client, machine_id_str)
 
     return ExpireHoldsResponse(
         expired_count=expired_count,
@@ -155,6 +248,200 @@ async def list_bookings(
     return [BookingOut.model_validate(serialize_mongo_doc(doc)) for doc in docs]
 
 
+async def _create_scheduled_booking(
+    db: AsyncDatabase[dict[str, Any]],
+    redis_client: aioredis.Redis | None,
+    payload: BookingCreate,
+    *,
+    now: datetime,
+    booking_code: str,
+    customer_user_id: str | None,
+    customer_email: str | None,
+) -> BookingOut:
+    """Create an advance time-slot booking with separate pickup time & strict overlap protection.
+
+    Concurrency control:
+      1. Short-lived Redis per-machine schedule mutex (`SET lock:schedule:{id} NX EX 10`)
+      2. MongoDB Replica Set multi-document transaction checking `[wash_start_at, wash_end_at]`
+         overlap (with 5-min turnover buffer) via `idx_bookings_machine_schedule`.
+    """
+    if payload.wash_start_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="กรุณาระบุเวลาเริ่มซักล่วงหน้า (wash_start_at) สำหรับการจองล่วงหน้า",
+        )
+
+    wash_start = ensure_utc(payload.wash_start_at)
+    if wash_start < now + timedelta(minutes=1):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="เวลาเริ่มซักล่วงหน้าต้องอยู่ในอนาคต (อย่างน้อยอีก 1 นาทีจากปัจจุบัน)",
+        )
+    if wash_start > now + timedelta(days=7):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="สามารถจองล่วงหน้าได้สูงสุด 7 วัน",
+        )
+
+    machine_oid = str_to_object_id(payload.machine_id)
+    mutex_acquired = False
+    if redis_client is not None:
+        try:
+            acquired = await redis_client.set(
+                schedule_lock_key(payload.machine_id),
+                booking_code,
+                nx=True,
+                ex=10,
+            )
+            if not acquired:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="มีลูกค้าอีกท่านกำลังยืนยันคิวล่วงหน้าบนตู้นี้อยู่ กรุณาลองใหม่อีกครั้ง",
+                )
+            mutex_acquired = True
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Redis schedule mutex skipped (%s); relying on MongoDB transaction.", exc)
+
+    try:
+        store_settings = await settings_service.get_store_settings(db)
+        grace_minutes = store_settings.holding_grace_period_minutes
+
+        async with db.client.start_session() as session:
+            async with await session.start_transaction():
+                machine_doc = await db.machines.find_one({"_id": machine_oid}, session=session)
+                if machine_doc is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
+                if machine_doc.get("status") in {
+                    MachineStatus.OFFLINE.value,
+                    MachineStatus.MAINTENANCE.value,
+                }:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"ตู้ {machine_doc['code']} ปิดปรับปรุงชั่วคราว ({machine_doc.get('status')})",
+                    )
+
+                supported_temps = machine_doc.get("supported_temps", [])
+                if payload.water_temp.value not in supported_temps:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Water temperature {payload.water_temp.value} is not supported by "
+                            f"{machine_doc.get('code')}."
+                        ),
+                    )
+
+                default_minutes = (
+                    40 if machine_doc.get("machine_type") == MachineType.DRYER.value else 30
+                )
+                cycle_minutes = payload.duration_minutes or default_minutes
+                wash_end = wash_start + timedelta(minutes=cycle_minutes)
+
+                pickup_at = (
+                    ensure_utc(payload.pickup_scheduled_at)
+                    if payload.pickup_scheduled_at is not None
+                    else wash_end
+                )
+                if pickup_at < wash_end:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="เวลานัดรับผ้าต้องไม่เร็วกว่าเวลาซักเสร็จ",
+                    )
+                if pickup_at > wash_end + timedelta(hours=24):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="สามารถกำหนดเวลานัดรับผ้าได้ไม่เกิน 24 ชั่วโมงหลังซักเสร็จ",
+                    )
+
+                overlap = await _find_overlapping_booking(
+                    db,
+                    machine_oid,
+                    wash_start,
+                    wash_end,
+                    session=session,
+                )
+                if overlap is not None:
+                    window_txt = _format_bkk_window(overlap["wash_start_at"], overlap["wash_end_at"])
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"ช่วงเวลาที่เลือกทับซ้อนกับคิวบนตู้ {machine_doc['code']} ({window_txt}) "
+                            f"— กรุณาเว้นช่วงอย่างน้อย {SCHEDULE_TURNOVER_BUFFER_MINUTES} นาทีหรือเลือกตู้อื่น"
+                        ),
+                    )
+
+                serialized_machine = serialize_mongo_doc(machine_doc)
+                pricing = MachinePricing.model_validate(serialized_machine["pricing"])
+                energy_profile = MachineEnergyProfile.model_validate(
+                    serialized_machine["energy_profile"]
+                )
+                pricing_snapshot = calculate_initial_pricing_snapshot(
+                    pricing,
+                    energy_profile,
+                    payload.water_temp,
+                    store_settings=store_settings,
+                    at_utc=wash_start,
+                )
+
+                auto_hold = (pickup_at - wash_end) > timedelta(minutes=grace_minutes)
+                hold_expires_at = wash_start + timedelta(minutes=SCHEDULE_LATE_ARRIVAL_GRACE_MINUTES)
+
+                booking_doc: dict[str, Any] = {
+                    "booking_code": booking_code,
+                    "machine_id": machine_oid,
+                    "machine_code": machine_doc["code"],
+                    "customer_alias": payload.customer_alias.strip(),
+                    "customer_user_id": str_to_object_id(customer_user_id) if customer_user_id else None,
+                    "customer_email": customer_email.strip().lower() if customer_email else None,
+                    "booking_mode": BookingMode.SCHEDULED.value,
+                    "water_temp": payload.water_temp.value,
+                    "status": BookingStatus.RESERVED.value,
+                    "pricing_snapshot": pricing_snapshot.model_dump(),
+                    "actual_cost": None,
+                    "holding_slot_code": None,
+                    "wash_start_at": wash_start,
+                    "wash_end_at": wash_end,
+                    "pickup_scheduled_at": pickup_at,
+                    "auto_hold_after_wash": auto_hold,
+                    "hold_expires_at": hold_expires_at,
+                    "started_at": None,
+                    "wash_completed_at": None,
+                    "holding_moved_at": None,
+                    "picked_up_at": None,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                insert_res = await db.bookings.insert_one(
+                    prepare_mongo_doc(booking_doc),
+                    session=session,
+                )
+                booking_doc["_id"] = insert_res.inserted_id
+    finally:
+        if mutex_acquired and redis_client is not None:
+            try:
+                await redis_client.delete(schedule_lock_key(payload.machine_id))
+            except Exception:  # noqa: BLE001
+                pass
+
+    booking_out = BookingOut.model_validate(serialize_mongo_doc(booking_doc))
+    email_service.notify_booking_reserved(
+        to_email=booking_out.customer_email,
+        customer_alias=booking_out.customer_alias,
+        booking_code=booking_out.booking_code,
+        machine_code=booking_out.machine_code,
+        water_temp=booking_out.water_temp.value,
+        total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
+        hold_expires_at=booking_out.hold_expires_at,
+        booking_mode=booking_out.booking_mode.value,
+        wash_start_at=booking_out.wash_start_at,
+        wash_end_at=booking_out.wash_end_at,
+        pickup_scheduled_at=booking_out.pickup_scheduled_at,
+        auto_hold_after_wash=booking_out.auto_hold_after_wash,
+    )
+    return booking_out
+
+
 async def create_booking(
     db: AsyncDatabase[dict[str, Any]],
     redis_client: aioredis.Redis | None,
@@ -164,13 +451,25 @@ async def create_booking(
     customer_user_id: str | None = None,
     customer_email: str | None = None,
 ) -> BookingOut:
-    """Create a 5-minute held booking using Redis `SET NX EX` + atomic MongoDB `find_one_and_update`."""
+    """Create either an IMMEDIATE 5-min held booking or a SCHEDULED time-slot booking."""
     await expire_stale_holds(db, redis_client)
 
-    machine_oid = str_to_object_id(payload.machine_id)
     now = utc_now()
-    hold_expires_at = now + timedelta(seconds=hold_ttl_seconds)
     booking_code = f"BK-{now.strftime('%Y%m%d')}-{secrets.token_hex(2).upper()}"
+
+    if payload.booking_mode == BookingMode.SCHEDULED:
+        return await _create_scheduled_booking(
+            db,
+            redis_client,
+            payload,
+            now=now,
+            booking_code=booking_code,
+            customer_user_id=customer_user_id,
+            customer_email=customer_email,
+        )
+
+    machine_oid = str_to_object_id(payload.machine_id)
+    hold_expires_at = now + timedelta(seconds=hold_ttl_seconds)
 
     # Layer 1: Ephemeral Redis distributed hold lock (SET NX EX)
     redis_lock_acquired = False
@@ -249,10 +548,43 @@ async def create_booking(
         )
 
     try:
+        default_minutes = (
+            40 if locked_machine.get("machine_type") == MachineType.DRYER.value else 30
+        )
+        cycle_minutes = payload.duration_minutes or default_minutes
+        wash_start = now
+        wash_end = now + timedelta(minutes=cycle_minutes)
+
+        # Ensure an immediate booking does not collide with an imminent scheduled reservation
+        overlap = await _find_overlapping_booking(db, machine_oid, wash_start, wash_end)
+        if overlap is not None:
+            window_txt = _format_bkk_window(overlap["wash_start_at"], overlap["wash_end_at"])
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"ตู้ {locked_machine['code']} มีคิวจองล่วงหน้าใกล้ถึงเวลาแล้ว ({window_txt}) "
+                    "กรุณาเลือกตู้อื่นหรือจองช่วงเวลาล่วงหน้าแทน"
+                ),
+            )
+
+        store_settings = await settings_service.get_store_settings(db)
+        pickup_at = (
+            ensure_utc(payload.pickup_scheduled_at)
+            if payload.pickup_scheduled_at is not None
+            else wash_end
+        )
+        if pickup_at < wash_end:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="เวลานัดรับผ้าต้องไม่เร็วกว่าเวลาซักเสร็จ",
+            )
+        auto_hold = (pickup_at - wash_end) > timedelta(
+            minutes=store_settings.holding_grace_period_minutes
+        )
+
         serialized_machine = serialize_mongo_doc(locked_machine)
         pricing = MachinePricing.model_validate(serialized_machine["pricing"])
         energy_profile = MachineEnergyProfile.model_validate(serialized_machine["energy_profile"])
-        store_settings = await settings_service.get_store_settings(db)
         pricing_snapshot = calculate_initial_pricing_snapshot(
             pricing,
             energy_profile,
@@ -268,11 +600,16 @@ async def create_booking(
             "customer_alias": payload.customer_alias.strip(),
             "customer_user_id": str_to_object_id(customer_user_id) if customer_user_id else None,
             "customer_email": customer_email.strip().lower() if customer_email else None,
+            "booking_mode": BookingMode.IMMEDIATE.value,
             "water_temp": payload.water_temp.value,
             "status": BookingStatus.RESERVED.value,
             "pricing_snapshot": pricing_snapshot.model_dump(),
             "actual_cost": None,
             "holding_slot_code": None,
+            "wash_start_at": wash_start,
+            "wash_end_at": wash_end,
+            "pickup_scheduled_at": pickup_at,
+            "auto_hold_after_wash": auto_hold,
             "hold_expires_at": hold_expires_at,
             "started_at": None,
             "wash_completed_at": None,
@@ -302,6 +639,11 @@ async def create_booking(
         water_temp=booking_out.water_temp.value,
         total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
         hold_expires_at=booking_out.hold_expires_at,
+        booking_mode=booking_out.booking_mode.value,
+        wash_start_at=booking_out.wash_start_at,
+        wash_end_at=booking_out.wash_end_at,
+        pickup_scheduled_at=booking_out.pickup_scheduled_at,
+        auto_hold_after_wash=booking_out.auto_hold_after_wash,
     )
     return booking_out
 
@@ -364,6 +706,27 @@ async def transition_booking_status(
     reconciled_actual_cost = None
     if payload.target_status == BookingStatus.CHECKED_IN:
         updates["hold_expires_at"] = None
+        # Scheduled reservations claim the physical machine atomically upon check-in
+        if booking_doc.get("booking_mode") == BookingMode.SCHEDULED.value:
+            claimed = await db.machines.find_one_and_update(
+                {"_id": booking_doc["machine_id"], "status": MachineStatus.AVAILABLE.value},
+                {
+                    "$set": {
+                        "status": MachineStatus.RESERVED.value,
+                        "current_booking_id": booking_oid,
+                        "updated_at": now,
+                    }
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            if claimed is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"ตู้ {booking_doc.get('machine_code')} ยังไม่ว่างในขณะนี้ "
+                        "กรุณารอคิวก่อนหน้าจบหรือเปิดประตูเอาผ้าออกก่อน Check-in"
+                    ),
+                )
     elif payload.target_status == BookingStatus.RUNNING:
         updates["started_at"] = now
         resolved_pm = payment_method or payload.payment_method
@@ -400,12 +763,16 @@ async def transition_booking_status(
     machine_oid = booking_doc["machine_id"]
     machine_id_str = object_id_to_str(machine_oid)
 
-    # Clear ephemeral Redis hold lock once customer checks in, cancels, or expires
-    if payload.target_status in {
-        BookingStatus.CHECKED_IN,
-        BookingStatus.CANCELLED,
-        BookingStatus.EXPIRED,
-    }:
+    # Clear ephemeral Redis hold lock once an IMMEDIATE customer checks in, cancels, or expires
+    if (
+        booking_doc.get("booking_mode") != BookingMode.SCHEDULED.value
+        and payload.target_status
+        in {
+            BookingStatus.CHECKED_IN,
+            BookingStatus.CANCELLED,
+            BookingStatus.EXPIRED,
+        }
+    ):
         await _release_redis_hold(redis_client, machine_id_str)
 
     # Synchronize machine status and atomically increment `cycle_count` on WASH_COMPLETED

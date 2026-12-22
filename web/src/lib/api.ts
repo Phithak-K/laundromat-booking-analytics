@@ -26,6 +26,7 @@ import type {
   LiveWeatherOut,
   MachineCreate,
   MachineOut,
+  MachineScheduleSlotOut,
   MachineStatus,
   MachineType,
   MachineUnloadResponse,
@@ -286,6 +287,14 @@ export function unloadMachine(machineId: string): Promise<MachineUnloadResponse>
     {
       method: "POST",
     }
+  );
+}
+
+export function listMachineSchedule(
+  machineId: string
+): Promise<MachineScheduleSlotOut[]> {
+  return requestJson<MachineScheduleSlotOut[]>(
+    `/api/machines/${encodeURIComponent(machineId)}/schedule`
   );
 }
 

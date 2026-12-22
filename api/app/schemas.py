@@ -96,6 +96,11 @@ class BookingStatus(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class BookingMode(StrEnum):
+    IMMEDIATE = "IMMEDIATE"
+    SCHEDULED = "SCHEDULED"
+
+
 class HoldingSlotType(StrEnum):
     BASKET = "BASKET"
     LOCKER = "LOCKER"
@@ -433,6 +438,10 @@ class BookingCreate(BaseModel):
     machine_id: PyObjectId
     customer_alias: str = Field(min_length=2, max_length=60)
     water_temp: WaterTemperature = WaterTemperature.COLD
+    booking_mode: BookingMode = BookingMode.IMMEDIATE
+    wash_start_at: UtcDatetime | None = None
+    duration_minutes: int | None = Field(default=None, ge=15, le=120)
+    pickup_scheduled_at: UtcDatetime | None = None
 
 
 class BookingTransitionRequest(BaseModel):
@@ -456,11 +465,16 @@ class BookingOut(BaseModel):
     customer_alias: str
     customer_user_id: PyObjectId | None = None
     customer_email: str | None = None
+    booking_mode: BookingMode = BookingMode.IMMEDIATE
     water_temp: WaterTemperature
     status: BookingStatus
     pricing_snapshot: PricingSnapshot
     actual_cost: ActualCostSnapshot | None = None
     holding_slot_code: str | None = None
+    wash_start_at: UtcDatetime | None = None
+    wash_end_at: UtcDatetime | None = None
+    pickup_scheduled_at: UtcDatetime | None = None
+    auto_hold_after_wash: bool = False
     hold_expires_at: UtcDatetime | None = None
     started_at: UtcDatetime | None = None
     wash_completed_at: UtcDatetime | None = None
@@ -468,6 +482,21 @@ class BookingOut(BaseModel):
     picked_up_at: UtcDatetime | None = None
     created_at: UtcDatetime
     updated_at: UtcDatetime
+
+
+class MachineScheduleSlotOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    booking_id: PyObjectId
+    booking_code: str
+    machine_code: str
+    booking_mode: BookingMode = BookingMode.IMMEDIATE
+    status: BookingStatus
+    water_temp: WaterTemperature
+    wash_start_at: UtcDatetime
+    wash_end_at: UtcDatetime
+    pickup_scheduled_at: UtcDatetime | None = None
+    auto_hold_after_wash: bool = False
 
 
 class ExpireHoldsResponse(BaseModel):

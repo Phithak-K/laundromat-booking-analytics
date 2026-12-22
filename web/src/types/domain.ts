@@ -22,6 +22,8 @@ export type MachineStatus =
 
 export type WaterTemperature = "COLD" | "WARM" | "HOT";
 
+export type BookingMode = "IMMEDIATE" | "SCHEDULED";
+
 export type BookingStatus =
   | "RESERVED"
   | "CHECKED_IN"
@@ -227,6 +229,10 @@ export interface BookingCreate {
   machine_id: ObjectIdString;
   customer_alias: string;
   water_temp: WaterTemperature;
+  booking_mode?: BookingMode;
+  wash_start_at?: IsoDateString | null;
+  duration_minutes?: number | null;
+  pickup_scheduled_at?: IsoDateString | null;
 }
 
 export interface BookingTransitionRequest {
@@ -246,11 +252,16 @@ export interface BookingOut {
   customer_alias: string;
   customer_user_id: ObjectIdString | null;
   customer_email: string | null;
+  booking_mode: BookingMode;
   water_temp: WaterTemperature;
   status: BookingStatus;
   pricing_snapshot: PricingSnapshot;
   actual_cost: ActualCostSnapshot | null;
   holding_slot_code: string | null;
+  wash_start_at: IsoDateString | null;
+  wash_end_at: IsoDateString | null;
+  pickup_scheduled_at: IsoDateString | null;
+  auto_hold_after_wash: boolean;
   hold_expires_at: IsoDateString | null;
   started_at: IsoDateString | null;
   wash_completed_at: IsoDateString | null;
@@ -258,6 +269,19 @@ export interface BookingOut {
   picked_up_at: IsoDateString | null;
   created_at: IsoDateString;
   updated_at: IsoDateString;
+}
+
+export interface MachineScheduleSlotOut {
+  booking_id: ObjectIdString;
+  booking_code: string;
+  machine_code: string;
+  booking_mode: BookingMode;
+  status: BookingStatus;
+  water_temp: WaterTemperature;
+  wash_start_at: IsoDateString;
+  wash_end_at: IsoDateString;
+  pickup_scheduled_at: IsoDateString | null;
+  auto_hold_after_wash: boolean;
 }
 
 export interface ExpireHoldsResponse {
