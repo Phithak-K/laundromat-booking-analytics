@@ -54,6 +54,12 @@ export type CycleTimingMode = "DEMO" | "REALTIME";
 export type CycleSource = "BOOKING" | "SIMULATOR" | "SYNTHETIC_HISTORY";
 export type WeatherCondition = "SUNNY" | "CLOUDY" | "RAINY";
 export type PaymentMethod = "COIN" | "QR_PROMPTPAY" | "BOOKING_PREPAID";
+export type MaintenanceType =
+  | "DRUM_CLEAN"
+  | "BELT_CHECK"
+  | "FILTER_CLEAN"
+  | "REPAIR"
+  | "INSPECTION";
 
 export interface MongoHealthStatus {
   connected: boolean;
@@ -176,6 +182,9 @@ export interface MachineOut {
   pricing: MachinePricing;
   energy_profile: MachineEnergyProfile;
   cycle_count: number;
+  last_maintained_cycle_count: number;
+  cycles_since_maintenance: number;
+  last_maintained_at: IsoDateString | null;
   maintenance_threshold_cycles: number;
   current_booking_id: ObjectIdString | null;
   updated_at: IsoDateString;
@@ -185,6 +194,37 @@ export interface MachineUnloadResponse {
   machine: MachineOut;
   completed_booking_id: ObjectIdString | null;
   door_event_emitted: boolean;
+}
+
+export interface MaintenanceRecordCreate {
+  maintenance_type?: MaintenanceType;
+  performed_by?: string;
+  notes?: string;
+  cost_thb?: DecimalString;
+  reset_cycle_counter?: boolean;
+  restore_available?: boolean;
+  new_threshold_cycles?: number | null;
+}
+
+export interface MaintenanceLogOut {
+  id: ObjectIdString;
+  machine_id: ObjectIdString;
+  machine_code: string;
+  machine_type: MachineType;
+  maintenance_type: MaintenanceType;
+  performed_by: string;
+  notes: string;
+  cost_thb: DecimalString;
+  cycles_at_maintenance: number;
+  cycles_since_previous: number;
+  counter_reset: boolean;
+  next_threshold_cycles: number;
+  performed_at: IsoDateString;
+}
+
+export interface MaintenanceRecordResponse {
+  machine: MachineOut;
+  log: MaintenanceLogOut;
 }
 
 export interface MachineCreate {
@@ -481,6 +521,8 @@ export interface MachineUsageStatsItem {
   machine_type: MachineType;
   capacity_kg: number;
   cycle_count: number;
+  last_maintained_cycle_count: number;
+  cycles_since_maintenance: number;
   logged_cycles: number;
   booking_cycles: number;
   simulator_cycles: number;
@@ -565,9 +607,13 @@ export interface PeakHourSlot {
 }
 
 export interface MaintenanceProjection {
+  machine_id: ObjectIdString | null;
   machine_code: string;
   machine_type: MachineType;
   cycle_count: number;
+  last_maintained_cycle_count: number;
+  cycles_since_maintenance: number;
+  last_maintained_at: IsoDateString | null;
   maintenance_threshold_cycles: number;
   avg_cycles_per_day: DecimalString;
   estimated_days_remaining: number | null;

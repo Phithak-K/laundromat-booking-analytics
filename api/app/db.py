@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 TELEMETRY_COLLECTION = "machine_telemetry"
 CYCLE_LOGS_COLLECTION = "machine_cycle_logs"
 USERS_COLLECTION = "users"
+MAINTENANCE_LOGS_COLLECTION = "maintenance_logs"
 TELEMETRY_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 
 # MongoDB partialFilterExpression does NOT support $ne / $nin; always enumerate with $in.
@@ -74,6 +75,8 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
                 ]
             },
             "cycle_count": {"bsonType": "int", "minimum": 0},
+            "last_maintained_cycle_count": {"bsonType": "int", "minimum": 0},
+            "last_maintained_at": {"bsonType": ["date", "null"]},
             "maintenance_threshold_cycles": {"bsonType": "int", "minimum": 10},
             "pricing": {
                 "bsonType": "object",
@@ -250,6 +253,39 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "email_notifications_enabled": {"bsonType": "bool"},
             "created_at": {"bsonType": "date"},
             "updated_at": {"bsonType": "date"},
+        },
+    },
+    "maintenance_logs": {
+        "bsonType": "object",
+        "required": [
+            "machine_id",
+            "machine_code",
+            "machine_type",
+            "maintenance_type",
+            "performed_by",
+            "notes",
+            "cost_thb",
+            "cycles_at_maintenance",
+            "cycles_since_previous",
+            "counter_reset",
+            "next_threshold_cycles",
+            "performed_at",
+        ],
+        "properties": {
+            "machine_id": {"bsonType": "objectId"},
+            "machine_code": {"bsonType": "string", "minLength": 2, "maxLength": 20},
+            "machine_type": {"enum": ["WASHER", "DRYER"]},
+            "maintenance_type": {
+                "enum": ["DRUM_CLEAN", "BELT_CHECK", "FILTER_CLEAN", "REPAIR", "INSPECTION"]
+            },
+            "performed_by": {"bsonType": "string", "minLength": 2, "maxLength": 60},
+            "notes": {"bsonType": "string", "maxLength": 300},
+            "cost_thb": {"bsonType": "decimal"},
+            "cycles_at_maintenance": {"bsonType": "int", "minimum": 0},
+            "cycles_since_previous": {"bsonType": "int", "minimum": 0},
+            "counter_reset": {"bsonType": "bool"},
+            "next_threshold_cycles": {"bsonType": "int", "minimum": 10},
+            "performed_at": {"bsonType": "date"},
         },
     },
 }
@@ -456,6 +492,16 @@ class DatabaseManager:
             [("email", ASCENDING)],
             unique=True,
             name="uq_users_email",
+        )
+
+        # maintenance_logs immutable service history indexes
+        await self.db[MAINTENANCE_LOGS_COLLECTION].create_index(
+            [("machine_id", ASCENDING), ("performed_at", DESCENDING)],
+            name="idx_maintenance_logs_machine_time",
+        )
+        await self.db[MAINTENANCE_LOGS_COLLECTION].create_index(
+            [("performed_at", DESCENDING)],
+            name="idx_maintenance_logs_time",
         )
         logger.info("Ensured MongoDB indexes and Time-Series collection.")
 

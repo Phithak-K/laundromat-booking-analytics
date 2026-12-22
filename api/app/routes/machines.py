@@ -18,8 +18,11 @@ from app.schemas import (
     MachineType,
     MachineUnloadResponse,
     MachineUpdate,
+    MaintenanceLogOut,
+    MaintenanceRecordCreate,
+    MaintenanceRecordResponse,
 )
-from app.services import booking_service, simulator_service
+from app.services import booking_service, maintenance_service, simulator_service
 from app.services.ws_manager import WebSocketManager
 from app.utils.owner_auth import require_owner_access
 from app.utils.serializers import (
@@ -74,6 +77,8 @@ async def create_machine(
         "pricing": payload.pricing.model_dump(),
         "energy_profile": payload.energy_profile.model_dump(),
         "cycle_count": 0,
+        "last_maintained_cycle_count": 0,
+        "last_maintained_at": None,
         "maintenance_threshold_cycles": payload.maintenance_threshold_cycles,
         "current_booking_id": None,
         "updated_at": now,
@@ -88,6 +93,44 @@ async def create_machine(
 
     doc["_id"] = res.inserted_id
     return MachineOut.model_validate(serialize_mongo_doc(doc))
+
+
+@router.get(
+    "/maintenance-logs",
+    response_model=list[MaintenanceLogOut],
+    summary="List recent machine maintenance & drum-cleaning logs",
+)
+async def get_maintenance_logs(
+    machine_id: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=200),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> list[MaintenanceLogOut]:
+    try:
+        return await maintenance_service.list_maintenance_logs(
+            db,
+            machine_id=machine_id,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post(
+    "/{machine_id}/maintenance",
+    response_model=MaintenanceRecordResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_owner_access)],
+    summary="Log maintenance / drum cleaning and reset cycles-since-maintenance (owner guard)",
+)
+async def record_maintenance(
+    machine_id: str,
+    payload: MaintenanceRecordCreate,
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> MaintenanceRecordResponse:
+    try:
+        return await maintenance_service.record_machine_maintenance(db, machine_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.patch(

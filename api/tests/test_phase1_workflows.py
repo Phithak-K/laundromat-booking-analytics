@@ -10,11 +10,18 @@ from decimal import Decimal
 import json
 from typing import Any
 
-from bson import ObjectId
+from bson import Decimal128, ObjectId
 from fastapi import HTTPException
+from pydantic import ValidationError
 import pytest
 
-from app.db import COLLECTION_JSON_SCHEMAS, CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION, USERS_COLLECTION
+from app.db import (
+    COLLECTION_JSON_SCHEMAS,
+    CYCLE_LOGS_COLLECTION,
+    MAINTENANCE_LOGS_COLLECTION,
+    TELEMETRY_COLLECTION,
+    USERS_COLLECTION,
+)
 from app.schemas import (
     BookingCreate,
     BookingMode,
@@ -26,9 +33,11 @@ from app.schemas import (
     HoldingSlotType,
     MachineStatus,
     MachineType,
+    MaintenanceRecordCreate,
+    MaintenanceType,
     WaterTemperature,
 )
-from app.services import booking_service, holding_service, settings_service
+from app.services import booking_service, holding_service, maintenance_service, settings_service
 from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
 from app.utils.serializers import prepare_mongo_doc, utc_now
 
@@ -243,10 +252,12 @@ class _FakeDb:
         self.store_settings = _FakeCollection([prepare_mongo_doc(settings_service.default_store_settings_doc())])
         self.machine_cycle_logs = _FakeCollection([])
         self.users = _FakeCollection([])
+        self.maintenance_logs = _FakeCollection([])
         self._collections: dict[str, _FakeCollection] = {
             TELEMETRY_COLLECTION: _FakeCollection([]),
             CYCLE_LOGS_COLLECTION: self.machine_cycle_logs,
             USERS_COLLECTION: self.users,
+            MAINTENANCE_LOGS_COLLECTION: self.maintenance_logs,
         }
 
     def __getitem__(self, name: str) -> _FakeCollection:
@@ -321,7 +332,9 @@ def test_json_schema_validators_cover_core_collections() -> None:
         "store_settings",
         "machine_cycle_logs",
         "users",
+        "maintenance_logs",
     }
+    assert COLLECTION_JSON_SCHEMAS["maintenance_logs"]["properties"]["cost_thb"]["bsonType"] == "decimal"
     assert COLLECTION_JSON_SCHEMAS["machines"]["properties"]["cycle_count"]["bsonType"] == "int"
     assert (
         COLLECTION_JSON_SCHEMAS["machines"]["properties"]["pricing"]["properties"]["base_price_thb"][
@@ -683,6 +696,85 @@ async def test_scheduled_booking_separate_pickup_and_overlap_prevention() -> Non
     assert db.machines.docs[0]["status"] == MachineStatus.RESERVED.value
     assert str(db.machines.docs[0]["current_booking_id"]) == imminent.id
 
+
+@pytest.mark.asyncio
+async def test_maintenance_reset_preserves_lifetime_cycles_and_logs_history() -> None:
+    """Verify maintenance ACID transaction, Decimal128 cost storage, baseline reset, and RUNNING guard."""
+    # Reject binary float for maintenance cost
+    with pytest.raises(ValidationError):
+        MaintenanceRecordCreate(cost_thb=150.5)  # type: ignore[arg-type]
+
+    machine = _sample_machine_doc()
+    machine["cycle_count"] = 195
+    machine["status"] = MachineStatus.MAINTENANCE.value
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+
+    # 1) Log drum cleaning with counter reset + restore AVAILABLE
+    res1 = await maintenance_service.record_machine_maintenance(
+        db,  # type: ignore[arg-type]
+        machine_id,
+        MaintenanceRecordCreate(
+            maintenance_type=MaintenanceType.DRUM_CLEAN,
+            performed_by="ช่างเอก",
+            notes="ล้างถังด้วยน้ำยาฆ่าเชื้อและทำความสะอาดท่อเดรน",
+            cost_thb=Decimal("150.00"),
+            reset_cycle_counter=True,
+            restore_available=True,
+        ),
+    )
+    assert res1.machine.cycle_count == 195  # lifetime preserved
+    assert res1.machine.last_maintained_cycle_count == 195
+    assert res1.machine.cycles_since_maintenance == 0
+    assert res1.machine.status == MachineStatus.AVAILABLE
+    assert res1.machine.last_maintained_at is not None
+    assert res1.log.cycles_at_maintenance == 195
+    assert res1.log.cycles_since_previous == 195
+    assert res1.log.counter_reset is True
+    assert res1.log.cost_thb == Decimal("150.00")
+    assert isinstance(db.maintenance_logs.docs[0]["cost_thb"], Decimal128)
+    assert db.client.last_session is not None
+    assert db.client.last_session.txn_committed == 1
+
+    # 2) After 12 new cycles, inspection without resetting counter keeps baseline at 195
+    db.machines.docs[0]["cycle_count"] = 207
+    res2 = await maintenance_service.record_machine_maintenance(
+        db,  # type: ignore[arg-type]
+        machine_id,
+        MaintenanceRecordCreate(
+            maintenance_type=MaintenanceType.BELT_CHECK,
+            performed_by="เจ้าของร้าน",
+            notes="ตรวจเช็กความตึงสายพาน ปกติดี",
+            cost_thb=Decimal("0.00"),
+            reset_cycle_counter=False,
+        ),
+    )
+    assert res2.machine.cycle_count == 207
+    assert res2.machine.last_maintained_cycle_count == 195
+    assert res2.machine.cycles_since_maintenance == 12
+    assert res2.log.cycles_since_previous == 12
+    assert res2.log.counter_reset is False
+
+    # 3) Reject logging maintenance while machine is RUNNING (409 Conflict)
+    db.machines.docs[0]["status"] = MachineStatus.RUNNING.value
+    with pytest.raises(HTTPException) as running_exc:
+        await maintenance_service.record_machine_maintenance(
+            db,  # type: ignore[arg-type]
+            machine_id,
+            MaintenanceRecordCreate(maintenance_type=MaintenanceType.FILTER_CLEAN),
+        )
+    assert running_exc.value.status_code == 409
+    assert db.client.last_session.txn_aborted == 1
+
+    # 4) Listing logs returns newest-first history
+    logs = await maintenance_service.list_maintenance_logs(
+        db,  # type: ignore[arg-type]
+        machine_id=machine_id,
+    )
+    assert len(logs) == 2
+    assert logs[0].maintenance_type == MaintenanceType.BELT_CHECK
+    assert logs[1].maintenance_type == MaintenanceType.DRUM_CLEAN
+
     # Cancelling a different future SCHEDULED booking must NOT release the claimed machine
     await booking_service.transition_booking_status(
         db,  # type: ignore[arg-type]
@@ -692,3 +784,82 @@ async def test_scheduled_booking_separate_pickup_and_overlap_prevention() -> Non
     )
     assert db.machines.docs[0]["status"] == MachineStatus.RESERVED.value
     assert str(db.machines.docs[0]["current_booking_id"]) == imminent.id
+
+
+@pytest.mark.asyncio
+async def test_maintenance_reset_preserves_lifetime_cycles_and_logs_history() -> None:
+    """Verify maintenance ACID transaction, Decimal128 cost storage, baseline reset, and RUNNING guard."""
+    # Reject binary float for maintenance cost
+    with pytest.raises(ValidationError):
+        MaintenanceRecordCreate(cost_thb=150.5)  # type: ignore[arg-type]
+
+    machine = _sample_machine_doc()
+    machine["cycle_count"] = 195
+    machine["status"] = MachineStatus.MAINTENANCE.value
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+
+    # 1) Log drum cleaning with counter reset + restore AVAILABLE
+    res1 = await maintenance_service.record_machine_maintenance(
+        db,  # type: ignore[arg-type]
+        machine_id,
+        MaintenanceRecordCreate(
+            maintenance_type=MaintenanceType.DRUM_CLEAN,
+            performed_by="ช่างเอก",
+            notes="ล้างถังด้วยน้ำยาฆ่าเชื้อและทำความสะอาดท่อเดรน",
+            cost_thb=Decimal("150.00"),
+            reset_cycle_counter=True,
+            restore_available=True,
+        ),
+    )
+    assert res1.machine.cycle_count == 195  # lifetime preserved
+    assert res1.machine.last_maintained_cycle_count == 195
+    assert res1.machine.cycles_since_maintenance == 0
+    assert res1.machine.status == MachineStatus.AVAILABLE
+    assert res1.machine.last_maintained_at is not None
+    assert res1.log.cycles_at_maintenance == 195
+    assert res1.log.cycles_since_previous == 195
+    assert res1.log.counter_reset is True
+    assert res1.log.cost_thb == Decimal("150.00")
+    assert isinstance(db.maintenance_logs.docs[0]["cost_thb"], Decimal128)
+    assert db.client.last_session is not None
+    assert db.client.last_session.txn_committed == 1
+
+    # 2) After 12 new cycles, inspection without resetting counter keeps baseline at 195
+    db.machines.docs[0]["cycle_count"] = 207
+    res2 = await maintenance_service.record_machine_maintenance(
+        db,  # type: ignore[arg-type]
+        machine_id,
+        MaintenanceRecordCreate(
+            maintenance_type=MaintenanceType.BELT_CHECK,
+            performed_by="เจ้าของร้าน",
+            notes="ตรวจเช็กความตึงสายพาน ปกติดี",
+            cost_thb=Decimal("0.00"),
+            reset_cycle_counter=False,
+        ),
+    )
+    assert res2.machine.cycle_count == 207
+    assert res2.machine.last_maintained_cycle_count == 195
+    assert res2.machine.cycles_since_maintenance == 12
+    assert res2.log.cycles_since_previous == 12
+    assert res2.log.counter_reset is False
+
+    # 3) Reject logging maintenance while machine is RUNNING (409 Conflict)
+    db.machines.docs[0]["status"] = MachineStatus.RUNNING.value
+    with pytest.raises(HTTPException) as running_exc:
+        await maintenance_service.record_machine_maintenance(
+            db,  # type: ignore[arg-type]
+            machine_id,
+            MaintenanceRecordCreate(maintenance_type=MaintenanceType.FILTER_CLEAN),
+        )
+    assert running_exc.value.status_code == 409
+    assert db.client.last_session.txn_aborted == 1
+
+    # 4) Listing logs returns newest-first history
+    logs = await maintenance_service.list_maintenance_logs(
+        db,  # type: ignore[arg-type]
+        machine_id=machine_id,
+    )
+    assert len(logs) == 2
+    assert logs[0].maintenance_type == MaintenanceType.BELT_CHECK
+    assert logs[1].maintenance_type == MaintenanceType.DRUM_CLEAN

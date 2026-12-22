@@ -478,13 +478,17 @@ async def get_machine_usage_summary(
             if logged_cycles > 0
             else Decimal("0.00")
         )
+        cycle_count = int(m.get("cycle_count", 0))
+        last_maint_cycles = int(m.get("last_maintained_cycle_count", 0))
         machine_items.append(
             MachineUsageStatsItem(
                 machine_id=m_id,
                 machine_code=str(m["code"]),
                 machine_type=MachineType(m["machine_type"]),
                 capacity_kg=int(m["capacity_kg"]),
-                cycle_count=int(m.get("cycle_count", 0)),
+                cycle_count=cycle_count,
+                last_maintained_cycle_count=last_maint_cycles,
+                cycles_since_maintenance=max(0, cycle_count - last_maint_cycles),
                 logged_cycles=logged_cycles,
                 booking_cycles=int(row["booking_cycles"]) if row else 0,
                 simulator_cycles=int(row["simulator_cycles"]) if row else 0,
@@ -799,17 +803,23 @@ async def get_baseline_forecast(
         recent_cycles = usage_by_machine.get(m_id, 0)
         avg_per_day = quantize_unit(Decimal(recent_cycles) / Decimal(effective_days))
         cycle_count = int(m.get("cycle_count", 0))
+        last_maint_cycles = int(m.get("last_maintained_cycle_count", 0))
+        cycles_since_maintenance = max(0, cycle_count - last_maint_cycles)
         threshold = int(m.get("maintenance_threshold_cycles", 200))
-        remaining_cycles = max(0, threshold - cycle_count)
+        remaining_cycles = max(0, threshold - cycles_since_maintenance)
         est_days: int | None = None
         if avg_per_day > Decimal("0.0000"):
             est_days = int((Decimal(remaining_cycles) / avg_per_day).to_integral_value())
 
         maintenance_projections.append(
             MaintenanceProjection(
+                machine_id=m_id,
                 machine_code=str(m["code"]),
                 machine_type=MachineType(m["machine_type"]),
                 cycle_count=cycle_count,
+                last_maintained_cycle_count=last_maint_cycles,
+                cycles_since_maintenance=cycles_since_maintenance,
+                last_maintained_at=m.get("last_maintained_at"),
                 maintenance_threshold_cycles=threshold,
                 avg_cycles_per_day=avg_per_day,
                 estimated_days_remaining=est_days,

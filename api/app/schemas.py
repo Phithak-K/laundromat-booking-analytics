@@ -6,7 +6,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 
 from bson import ObjectId
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, model_validator
 
 from app.utils.serializers import (
     decimal128_to_decimal,
@@ -164,6 +164,14 @@ class PaymentMethod(StrEnum):
     COIN = "COIN"
     QR_PROMPTPAY = "QR_PROMPTPAY"
     BOOKING_PREPAID = "BOOKING_PREPAID"
+
+
+class MaintenanceType(StrEnum):
+    DRUM_CLEAN = "DRUM_CLEAN"
+    BELT_CHECK = "BELT_CHECK"
+    FILTER_CLEAN = "FILTER_CLEAN"
+    REPAIR = "REPAIR"
+    INSPECTION = "INSPECTION"
 
 
 # Strict finite-state transition contract for bookings
@@ -393,15 +401,58 @@ class MachineOut(BaseModel):
     pricing: MachinePricing
     energy_profile: MachineEnergyProfile
     cycle_count: int = 0
+    last_maintained_cycle_count: int = 0
+    cycles_since_maintenance: int = 0
+    last_maintained_at: UtcDatetime | None = None
     maintenance_threshold_cycles: int = 200
     current_booking_id: PyObjectId | None = None
     updated_at: UtcDatetime
+
+    @model_validator(mode="after")
+    def _compute_cycles_since_maintenance(self) -> "MachineOut":
+        self.cycles_since_maintenance = max(0, self.cycle_count - self.last_maintained_cycle_count)
+        return self
 
 
 class MachineUnloadResponse(BaseModel):
     machine: MachineOut
     completed_booking_id: PyObjectId | None = None
     door_event_emitted: bool = True
+
+
+class MaintenanceRecordCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    maintenance_type: MaintenanceType = MaintenanceType.DRUM_CLEAN
+    performed_by: str = Field(default="เจ้าของร้าน", min_length=2, max_length=60)
+    notes: str = Field(default="", max_length=300)
+    cost_thb: MoneyDecimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
+    reset_cycle_counter: bool = True
+    restore_available: bool = True
+    new_threshold_cycles: int | None = Field(default=None, ge=10, le=10000)
+
+
+class MaintenanceLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, extra="ignore")
+
+    id: PyObjectId
+    machine_id: PyObjectId
+    machine_code: str
+    machine_type: MachineType
+    maintenance_type: MaintenanceType
+    performed_by: str
+    notes: str
+    cost_thb: MoneyDecimal
+    cycles_at_maintenance: int
+    cycles_since_previous: int
+    counter_reset: bool
+    next_threshold_cycles: int
+    performed_at: UtcDatetime
+
+
+class MaintenanceRecordResponse(BaseModel):
+    machine: MachineOut
+    log: MaintenanceLogOut
 
 
 # ---------------------------------------------------------------------------
@@ -742,6 +793,8 @@ class MachineUsageStatsItem(BaseModel):
     machine_type: MachineType
     capacity_kg: int
     cycle_count: int
+    last_maintained_cycle_count: int = 0
+    cycles_since_maintenance: int = 0
     logged_cycles: int
     booking_cycles: int
     simulator_cycles: int
@@ -826,9 +879,13 @@ class PeakHourSlot(BaseModel):
 
 
 class MaintenanceProjection(BaseModel):
+    machine_id: PyObjectId | None = None
     machine_code: str
     machine_type: MachineType
     cycle_count: int
+    last_maintained_cycle_count: int = 0
+    cycles_since_maintenance: int = 0
+    last_maintained_at: UtcDatetime | None = None
     maintenance_threshold_cycles: int
     avg_cycles_per_day: UnitDecimal
     estimated_days_remaining: int | None = None

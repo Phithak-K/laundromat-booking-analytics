@@ -14,6 +14,7 @@ import { GracefulTurnoverQueue } from "@/components/owner/GracefulTurnoverQueue"
 import { HoldingQueuePanel } from "@/components/owner/HoldingQueuePanel";
 import { MachineFleetTable } from "@/components/owner/MachineFleetTable";
 import { MachineUsageLedger } from "@/components/owner/MachineUsageLedger";
+import { MaintenancePanel } from "@/components/owner/MaintenancePanel";
 import { OwnerPinGate } from "@/components/owner/OwnerPinGate";
 import { TariffSettingsForm } from "@/components/owner/TariffSettingsForm";
 import { TemperatureMarginChart } from "@/components/owner/TemperatureMarginChart";
@@ -29,6 +30,8 @@ import {
   listBookings,
   listHoldingSlots,
   listMachines,
+  listMaintenanceLogs,
+  recordMachineMaintenance,
   releaseHoldingSlot,
   seedHistoricalDemo,
   setStoredOwnerPasscode,
@@ -45,6 +48,8 @@ import type {
   HoldingSlotOut,
   MachineOut,
   MachineUsageSummaryOut,
+  MaintenanceLogOut,
+  MaintenanceRecordCreate,
   OwnerAuthStatusOut,
   StoreSettingsOut,
   TelemetryRecordOut,
@@ -67,6 +72,8 @@ export default function OwnerDashboardPage() {
   const [gateLocked, setGateLocked] = useState<boolean>(false);
   const [seedDays, setSeedDays] = useState<number>(60);
   const [machines, setMachines] = useState<MachineOut[]>([]);
+  const [maintenanceLogs, setMaintenanceLogs] = useState<MaintenanceLogOut[]>([]);
+  const [selectedMaintenanceMachineId, setSelectedMaintenanceMachineId] = useState<string>("");
   const [liveTelemetryByMachine, setLiveTelemetryByMachine] = useState<
     Record<string, TelemetryRecordOut>
   >({});
@@ -103,6 +110,7 @@ export default function OwnerDashboardPage() {
         machinesRes,
         slotsRes,
         washDoneRes,
+        maintenanceLogsRes,
       ] = await Promise.all([
         getAnalyticsSummary(),
         getRevenueByTemperature(),
@@ -113,6 +121,7 @@ export default function OwnerDashboardPage() {
         listMachines(),
         listHoldingSlots(),
         listBookings({ status: "WASH_COMPLETED", limit: 20 }),
+        listMaintenanceLogs({ limit: 30 }),
       ]);
       setSummary(summaryRes);
       setTempAnalytics(tempRes);
@@ -133,6 +142,7 @@ export default function OwnerDashboardPage() {
       setMachines(machinesRes);
       setHoldingSlots(slotsRes);
       setCompletedBookings(washDoneRes);
+      setMaintenanceLogs(maintenanceLogsRes);
     } catch (err: unknown) {
       const msg =
         err instanceof ApiError
@@ -284,6 +294,40 @@ export default function OwnerDashboardPage() {
             ? err.message
             : "Failed to unload machine";
       setError(msg);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  function handleJumpToMaintenance(machineId: string) {
+    setSelectedMaintenanceMachineId(machineId);
+    const el = document.getElementById("maintenance-panel");
+    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function handleRecordMaintenance(
+    machineId: string,
+    payload: MaintenanceRecordCreate
+  ): Promise<boolean> {
+    setBusyKey("maintenance");
+    setError(null);
+    setActionMessage(null);
+    try {
+      const res = await recordMachineMaintenance(machineId, payload);
+      setActionMessage(
+        `บันทึกการซ่อมบำรุงตู้ ${res.machine.code} (${res.log.maintenance_type}) สำเร็จ — รอบดูแลรักษารีเซ็ตเป็น ${res.machine.cycles_since_maintenance}/${res.machine.maintenance_threshold_cycles} (คงยอดสะสมรวม ${res.machine.cycle_count} รอบ)`
+      );
+      await loadDashboard(true);
+      return true;
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to record machine maintenance";
+      setError(msg);
+      return false;
     } finally {
       setBusyKey(null);
     }
@@ -499,6 +543,7 @@ export default function OwnerDashboardPage() {
                   machines={machines}
                   busyKey={busyKey}
                   onUnloadMachine={(machine) => void handleUnloadOwnerMachine(machine)}
+                  onSelectForMaintenance={(machine) => handleJumpToMaintenance(machine.id)}
                 />
                 <HoldingQueuePanel
                   holdingSlots={holdingSlots}
@@ -526,7 +571,22 @@ export default function OwnerDashboardPage() {
               </div>
 
               {machineUsage ? <MachineUsageLedger machineUsage={machineUsage} /> : null}
-              {forecast ? <ForecastSection forecast={forecast} /> : null}
+              {forecast ? (
+                <ForecastSection
+                  forecast={forecast}
+                  onQuickMaintenance={handleJumpToMaintenance}
+                />
+              ) : null}
+              {machines.length > 0 ? (
+                <MaintenancePanel
+                  machines={machines}
+                  logs={maintenanceLogs}
+                  selectedMachineId={selectedMaintenanceMachineId}
+                  submitting={busyKey === "maintenance"}
+                  onSelectMachineId={setSelectedMaintenanceMachineId}
+                  onSubmitMaintenance={handleRecordMaintenance}
+                />
+              ) : null}
             </div>
           )}
         </>

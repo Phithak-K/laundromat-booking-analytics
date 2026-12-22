@@ -32,6 +32,9 @@ import type {
   MachineUnloadResponse,
   MachineUpdate,
   MachineUsageSummaryOut,
+  MaintenanceLogOut,
+  MaintenanceRecordCreate,
+  MaintenanceRecordResponse,
   MultiCycleStartRequest,
   MultiCycleStartResponse,
   MultiCycleStopRequest,
@@ -295,6 +298,34 @@ export function listMachineSchedule(
 ): Promise<MachineScheduleSlotOut[]> {
   return requestJson<MachineScheduleSlotOut[]>(
     `/api/machines/${encodeURIComponent(machineId)}/schedule`
+  );
+}
+
+export function listMaintenanceLogs(params?: {
+  machine_id?: string;
+  limit?: number;
+}): Promise<MaintenanceLogOut[]> {
+  const query = new URLSearchParams();
+  if (params?.machine_id) {
+    query.set("machine_id", params.machine_id);
+  }
+  if (params?.limit !== undefined) {
+    query.set("limit", String(params.limit));
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return requestJson<MaintenanceLogOut[]>(`/api/machines/maintenance-logs${suffix}`);
+}
+
+export function recordMachineMaintenance(
+  machineId: string,
+  payload: MaintenanceRecordCreate
+): Promise<MaintenanceRecordResponse> {
+  return requestJson<MaintenanceRecordResponse>(
+    `/api/machines/${encodeURIComponent(machineId)}/maintenance`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
   );
 }
 

@@ -17,9 +17,10 @@ const WEATHER_META: Record<WeatherCondition, { label: string; badgeClass: string
 
 export interface ForecastSectionProps {
   forecast: AnalyticsForecastOut;
+  onQuickMaintenance?: (machineId: string) => void;
 }
 
-export function ForecastSection({ forecast }: ForecastSectionProps) {
+export function ForecastSection({ forecast, onQuickMaintenance }: ForecastSectionProps) {
   return (
     <section className="sf-glass space-y-5 rounded-2xl p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -113,29 +114,60 @@ export function ForecastSection({ forecast }: ForecastSectionProps) {
               3. คาดการณ์รอบบำรุงรักษา (Maintenance)
             </h3>
             <div className="space-y-2">
-              {forecast.maintenance_projections.map((item) => (
-                <div
-                  key={item.machine_code}
-                  className="flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.025] px-3 py-2.5 text-xs tabular-nums"
-                >
-                  <div>
-                    <p className="font-mono font-semibold text-white">
-                      {item.machine_code}{" "}
-                      <span className="font-sans font-normal text-slate-400">
-                        ({item.cycle_count}/{item.maintenance_threshold_cycles})
+              {forecast.maintenance_projections.map((item) => {
+                const overdue =
+                  item.cycles_since_maintenance >= item.maintenance_threshold_cycles;
+                return (
+                  <div
+                    key={item.machine_code}
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs tabular-nums ${
+                      overdue
+                        ? "border-rose-400/35 bg-rose-500/10"
+                        : "border-white/10 bg-white/[0.025]"
+                    }`}
+                  >
+                    <div>
+                      <p className="font-mono font-semibold text-white">
+                        {item.machine_code}{" "}
+                        <span
+                          className={`font-sans font-normal ${
+                            overdue ? "text-rose-300" : "text-slate-400"
+                          }`}
+                        >
+                          ({item.cycles_since_maintenance}/{item.maintenance_threshold_cycles})
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        เฉลี่ย {formatDecimal(item.avg_cycles_per_day, 2)} รอบ/วัน · สะสม{" "}
+                        {item.cycle_count}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`font-bold ${overdue ? "text-rose-300" : "text-cyan-300"}`}
+                      >
+                        {overdue
+                          ? "ครบกำหนด!"
+                          : item.estimated_days_remaining !== null
+                            ? `~${item.estimated_days_remaining} วัน`
+                            : "—"}
                       </span>
-                    </p>
-                    <p className="text-[11px] text-slate-400">
-                      เฉลี่ย {formatDecimal(item.avg_cycles_per_day, 2)} รอบ/วัน
-                    </p>
+                      {onQuickMaintenance && item.machine_id ? (() => {
+                        const targetId = item.machine_id;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onQuickMaintenance(targetId)}
+                            className="rounded-md border border-white/15 bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:border-cyan-400/40 hover:text-cyan-200"
+                          >
+                            รีเซ็ต
+                          </button>
+                        );
+                      })() : null}
+                    </div>
                   </div>
-                  <span className="font-bold text-cyan-300">
-                    {item.estimated_days_remaining !== null
-                      ? `~${item.estimated_days_remaining} วัน`
-                      : "—"}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>

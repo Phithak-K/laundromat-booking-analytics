@@ -643,9 +643,17 @@ async def seed_historical_demo_data(
     for m in machines:
         m_id = m["_id"]
         synced_total = synthetic_counter_by_machine[m_id] + live_counts.get(m_id, 0)
+        existing_baseline = int(m.get("last_maintained_cycle_count", 0))
+        clamped_baseline = min(existing_baseline, synced_total)
         await db.machines.update_one(
             {"_id": m_id},
-            {"$set": {"cycle_count": synced_total, "updated_at": now_utc}},
+            {
+                "$set": {
+                    "cycle_count": synced_total,
+                    "last_maintained_cycle_count": clamped_baseline,
+                    "updated_at": now_utc,
+                }
+            },
         )
 
     logger.info(
