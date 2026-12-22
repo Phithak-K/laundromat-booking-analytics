@@ -18,6 +18,7 @@ from app.schemas import (
 )
 from app.seed import seed_historical_demo_data
 from app.services import analytics_service
+from app.utils.owner_auth import require_owner_access
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
@@ -71,6 +72,7 @@ async def get_analytics_forecast(
 @router.post(
     "/seed-history",
     response_model=HistoricalSeedResponse,
+    dependencies=[Depends(require_owner_access)],
     summary="Seed 7–90 days of synthetic bookings, machine_cycle_logs, weather patterns, and telemetry",
 )
 async def seed_historical_analytics_demo(

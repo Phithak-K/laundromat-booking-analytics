@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     auto_seed_on_startup: bool = True
     hold_ttl_seconds: int = 300
     holding_grace_period_minutes: int = 15
+    owner_passcode: str = "1234"
+    enforce_owner_auth: bool = False
 
     @property
     def cors_origin_list(self) -> list[str]:

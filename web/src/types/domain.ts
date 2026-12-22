@@ -99,6 +99,12 @@ export interface StoreSettingsUpdate {
   holding_grace_period_minutes?: number;
 }
 
+export interface OwnerAuthStatusOut {
+  authorized: boolean;
+  enforce_owner_auth: boolean;
+  mode: string;
+}
+
 export interface MachinePricing {
   base_price_thb: DecimalString;
   warm_surcharge_thb: DecimalString;

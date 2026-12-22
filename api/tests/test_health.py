@@ -32,6 +32,7 @@ from app.schemas import (
 from app.services.holding_service import build_holding_slot_doc, to_holding_slot_out
 from app.services.pricing_service import calculate_initial_pricing_snapshot
 from app.services.ws_manager import CHANGE_STREAM_COLLECTIONS, WebSocketManager
+from app.utils.owner_auth import verify_owner_passcode
 from app.utils.serializers import (
     decimal128_to_decimal,
     decimal_to_decimal128,
@@ -214,3 +215,24 @@ def test_polymorphic_holding_slots_basket_and_locker() -> None:
     assert dumped["has_pin"] is True
     assert dumped["pin_expires_at"] is not None
     assert "pin_hash" not in dumped
+
+
+def test_owner_passcode_guard_verify_endpoint_and_constant_time() -> None:
+    assert verify_owner_passcode("1234", "1234") is True
+    assert verify_owner_passcode("0000", "1234") is False
+    assert verify_owner_passcode(None, "1234") is False
+
+    app = create_app()
+    client = TestClient(app)
+
+    status_resp = client.get("/api/settings/owner-auth")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["mode"] == "demo_unlocked"
+    assert status_resp.json()["authorized"] is True
+
+    bad_resp = client.post("/api/settings/verify-owner", json={"passcode": "9999"})
+    assert bad_resp.status_code == 401
+
+    ok_resp = client.post("/api/settings/verify-owner", json={"passcode": "1234"})
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["authorized"] is True

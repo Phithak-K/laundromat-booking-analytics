@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db import get_mongo_db
@@ -18,6 +18,7 @@ from app.schemas import (
     HoldingSlotType,
 )
 from app.services import holding_service
+from app.utils.owner_auth import require_owner_access
 
 router = APIRouter(prefix="/api/holding-slots", tags=["holding-slots"])
 
@@ -34,6 +35,7 @@ async def list_holding_slots(
     "",
     response_model=HoldingSlotOut,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_owner_access)],
     summary="Create a new holding slot (defaults to BASKET; supports LOCKER)",
 )
 async def create_holding_slot(
@@ -46,6 +48,7 @@ async def create_holding_slot(
 @router.post(
     "/assign",
     response_model=HoldingSlotAssignResponse,
+    dependencies=[Depends(require_owner_access)],
     summary="Atomically move a WASH_COMPLETED booking to a BASKET or LOCKER slot and release the machine",
 )
 async def assign_holding_slot(
@@ -66,6 +69,9 @@ async def assign_holding_slot(
 async def release_holding_slot(
     slot_code: str,
     payload: HoldingSlotReleaseRequest,
+    request: Request,
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> HoldingSlotReleaseResponse:
+    if payload.manual_override:
+        await require_owner_access(request)
     return await holding_service.release_holding_slot(db, slot_code, payload)

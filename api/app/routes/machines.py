@@ -20,6 +20,7 @@ from app.schemas import (
 )
 from app.services import booking_service, simulator_service
 from app.services.ws_manager import WebSocketManager
+from app.utils.owner_auth import require_owner_access
 from app.utils.serializers import (
     prepare_mongo_doc,
     serialize_mongo_doc,
@@ -53,16 +54,14 @@ async def list_machines(
     "",
     response_model=MachineOut,
     status_code=status.HTTP_201_CREATED,
-    summary="Register a new washer or dryer",
+    dependencies=[Depends(require_owner_access)],
+    summary="Register a new washer or dryer (owner guard)",
 )
 async def create_machine(
     payload: MachineCreate,
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> MachineOut:
-    """Create a machine document using Decimal128 for pricing & energy fields.
-
-    TODO(auth): Restrict machine creation to authenticated owner/admin role.
-    """
+    """Create a machine document using Decimal128 for pricing & energy fields."""
     now = utc_now()
     doc: dict[str, Any] = {
         "code": payload.code,
@@ -90,16 +89,18 @@ async def create_machine(
     return MachineOut.model_validate(serialize_mongo_doc(doc))
 
 
-@router.patch("/{machine_id}", response_model=MachineOut, summary="Update machine configuration or status")
+@router.patch(
+    "/{machine_id}",
+    response_model=MachineOut,
+    dependencies=[Depends(require_owner_access)],
+    summary="Update machine configuration or status (owner guard)",
+)
 async def update_machine(
     machine_id: str,
     payload: MachineUpdate,
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> MachineOut:
-    """Partially update a machine document.
-
-    TODO(auth): Guard maintenance/pricing updates behind owner role & audit trail.
-    """
+    """Partially update a machine document."""
     try:
         machine_oid = str_to_object_id(machine_id)
     except ValueError as exc:

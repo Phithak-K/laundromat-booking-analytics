@@ -30,6 +30,7 @@ import type {
   MultiCycleStartResponse,
   MultiCycleStopRequest,
   MultiCycleStopResponse,
+  OwnerAuthStatusOut,
   StoreSettingsOut,
   StoreSettingsUpdate,
   TelemetryEmitRequest,
@@ -77,6 +78,34 @@ function extractErrorDetail(payload: unknown, fallback: string): string {
   return fallback;
 }
 
+const OWNER_PASSCODE_STORAGE_KEY = "spinflow_owner_passcode";
+
+export function getStoredOwnerPasscode(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.sessionStorage.getItem(OWNER_PASSCODE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredOwnerPasscode(passcode: string | null): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (passcode) {
+      window.sessionStorage.setItem(OWNER_PASSCODE_STORAGE_KEY, passcode);
+    } else {
+      window.sessionStorage.removeItem(OWNER_PASSCODE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted browsing contexts
+  }
+}
+
 async function requestJson<TResponse>(
   path: string,
   init?: RequestInit
@@ -88,6 +117,10 @@ async function requestJson<TResponse>(
   }
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
+  }
+  const ownerPasscode = getStoredOwnerPasscode();
+  if (ownerPasscode && !headers.has("X-Owner-Passcode")) {
+    headers.set("X-Owner-Passcode", ownerPasscode);
   }
 
   const response = await fetch(url, {
@@ -125,6 +158,17 @@ export function updateStoreSettings(
   return requestJson<StoreSettingsOut>("/api/settings", {
     method: "PATCH",
     body: JSON.stringify(payload),
+  });
+}
+
+export function getOwnerAuthStatus(): Promise<OwnerAuthStatusOut> {
+  return requestJson<OwnerAuthStatusOut>("/api/settings/owner-auth");
+}
+
+export function verifyOwnerPasscode(passcode: string): Promise<OwnerAuthStatusOut> {
+  return requestJson<OwnerAuthStatusOut>("/api/settings/verify-owner", {
+    method: "POST",
+    body: JSON.stringify({ passcode }),
   });
 }
 

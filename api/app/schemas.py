@@ -248,6 +248,18 @@ class StoreSettingsUpdate(BaseModel):
     holding_grace_period_minutes: int | None = Field(default=None, ge=5, le=60)
 
 
+class OwnerAuthVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    passcode: str = Field(min_length=4, max_length=32)
+
+
+class OwnerAuthStatusOut(BaseModel):
+    authorized: bool
+    enforce_owner_auth: bool
+    mode: str
+
+
 # ---------------------------------------------------------------------------
 # Machine Schemas
 # ---------------------------------------------------------------------------

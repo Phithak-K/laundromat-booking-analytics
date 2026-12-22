@@ -2,7 +2,22 @@
 
 ระบบเว็บจัดการร้านสะดวกซักอัจฉริยะ (Smart Laundromat) ที่รวม **การจองคิวล็อกเวลา 5 นาที**, **ระบบคืนเครื่องแบบ Graceful Turnover (`BASKET` / `LOCKER`)**, **ตัวจำลองเครื่องซัก IoT (Auto-Cycle Telemetry Simulator)** และ **แดชบอร์ดวิเคราะห์ต้นทุนและพยากรณ์เชิงสถิติด้วย NoSQL** — พัฒนาด้วย **MongoDB 8 (Single-Node Replica Set + Time-Series + `$jsonSchema`)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)** และ **Next.js (App Router + Strict TypeScript + Tailwind CSS)**
 
-> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 22 unit/workflow tests ผ่านครบ)
+> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), **Owner Passcode Guard (`X-Owner-Passcode`)**, ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 23 unit/workflow tests ผ่านครบ)
+
+---
+
+## ตัวอย่างหน้าจอระบบจริง (Live UI Screenshots)
+
+### แดชบอร์ดเจ้าของร้าน (`/owner`) — Live Shop Floor, KPI Gross Margin, Holding Queue & Analytics
+![SpinFlow Owner Operations & NoSQL Analytics](docs/screenshots/owner-dashboard.png)
+
+### ตัวจำลองเครื่องซัก/อบหลายตู้พร้อมช่องหยอดเหรียญจริง (`/simulator`)
+![SpinFlow Virtual IoT Machine Simulator](docs/screenshots/simulator-floor.png)
+
+### หน้าจองคิวลูกค้า Mobile-First PWA (`/book`)
+<p align="center">
+  <img src="docs/screenshots/book-mobile.png" alt="SpinFlow Customer Queue & Booking Mobile-First" width="380" />
+</p>
 
 ---
 
@@ -233,7 +248,8 @@ npm run dev
 - **ความแม่นยำทางการเงินและพลังงาน:** ค่าบริการ ส่วนต่างอุณหภูมิน้ำ และต้นทุนไฟ/น้ำทั้งหมดใช้ `decimal.Decimal` (Python) คู่กับ `bson.decimal128.Decimal128` (MongoDB) และปฏิเสธ binary `float` ตั้งแต่ชั้น Schema Validation (ส่งออกผ่าน JSON เป็น fixed-precision string เช่น `"45.00"`)
 - **Strict TypeScript (0 `any`):** เปิด `strict: true` ใน `tsconfig.json` และบังคับกฎ `@typescript-eslint/no-explicit-any: "error"` ทั่วทั้ง `web/src`
 - **ไม่มีข้อมูลจำลอง Hardcode ฝั่งหน้าเว็บ:** ทุกหน้าจอเรียกข้อมูลจริงจาก FastAPI ผ่าน Typed API Client (`web/src/lib/api.ts`) โดยแยก `NEXT_PUBLIC_API_URL` (ฝั่งเบราว์เซอร์) และ `INTERNAL_API_URL` (ฝั่ง SSR ในเครือข่าย Docker)
-- **Lightweight UI & SVG Motion (Low GPU/CPU Footprint):** ธีม Dark Minimal + Subtle Glassmorphism พร้อมผังแยกโซนตู้หน้าร้าน (`ShopFloorBay` แยกโซนเครื่องซัก 4 ตู้ / เครื่องอบ 2 ตู้) และแอนิเมชันถังซัก/อบ (`WashingMachineVisual`) พัฒนาด้วย **Tailwind CSS, CSS `@keyframes` และ Inline SVG เท่านั้น** (ไม่ใช้ WebGL/Three.js, ไม่ใช้ `background-attachment: fixed` หรือ per-card `backdrop-filter` ที่กิน GPU และรองรับ `prefers-reduced-motion: reduce`)
+- **Lightweight UI & SVG Motion (Low GPU/CPU Footprint):** ธีม Dark Minimal + Subtle Glassmorphism พร้อมผังแยกโซนตู้หน้าร้าน (`ShopFloorBay` แยกโซนเครื่องซัก 4 ตู้ / เครื่องอบ 2 ตู้) และแอนิเมชันถังซัก/อบ (`WashingMachineVisual`) พัฒนาด้วย **Tailwind CSS, CSS `@keyframes` และ Inline SVG เท่านั้น** (ไม่ใช้ WebGL/Three.js, ไม่ใช้ `background-attachment: fixed` หรือ per-card `backdrop-filter` ที่กิน GPU และรองรับ `prefers-reduced-motion: reduce`) พร้อมโครงสร้างโค้ดแบบ Modular Sub-components แยกชัดเจน (`web/src/components/owner/*` และ `web/src/components/simulator/*`)
+- **Owner Passcode Guard (Demo Mode vs Strict Mode):** Endpoint ฝั่งเจ้าของร้าน (`POST/PATCH /api/machines`, `PATCH /api/settings`, `POST /api/holding-slots`, `manual_override`, `POST /api/analytics/seed-history`) ผูก Dependency [owner_auth.py](api/app/utils/owner_auth.py) ที่ตรวจ header `X-Owner-Passcode` ด้วย `hmac.compare_digest` — ค่าเริ่มต้นเป็น **Demo Mode (`ENFORCE_OWNER_AUTH=false`)** เพื่อให้ผู้ตรวจงาน/ผู้สัมภาษณ์สลับบทบาทได้ทันทีโดยไม่ต้องสมัครสมาชิก และมีปุ่ม **"ทดสอบล็อก PIN (1234)"** บนหน้า `/owner` รวมถึงเปิด Strict Mode ได้ทันทีด้วย `ENFORCE_OWNER_AUTH=true`
 - **ความปลอดภัยระดับ Container:** ทั้ง `api/Dockerfile` และ `web/Dockerfile` รันโปรเซสด้วย non-root user
 
 ---
