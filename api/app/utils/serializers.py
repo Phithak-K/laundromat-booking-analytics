@@ -143,7 +143,7 @@ def serialize_mongo_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in doc.items():
         if key == "_id":
-            result["id"] = object_id_to_str(value) if isinstance(value, (ObjectId, str)) else str(value)
+            result["id"] = object_id_to_str(value) if isinstance(value, ObjectId) else str(value)
         else:
             result[key] = _serialize_value(value)
     return result

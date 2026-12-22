@@ -98,6 +98,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3001,http://127.0.0.1:3001}
       AUTO_SEED_ON_STARTUP: ${AUTO_SEED_ON_STARTUP:-true}
       HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
+      HOLDING_GRACE_PERIOD_MINUTES: ${HOLDING_GRACE_PERIOD_MINUTES:-15}
     healthcheck:
       test:
         [

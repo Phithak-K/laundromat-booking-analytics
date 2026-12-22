@@ -1,4 +1,4 @@
-"""Virtual Holding Basket / Smart Locker routes (`BASKET` default, `LOCKER` optional)."""
+"""Graceful Turnover Holding Basket / Smart Locker routes (`BASKET` default, `LOCKER` optional)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,11 @@ from pymongo.asynchronous.database import AsyncDatabase
 from app.db import get_mongo_db
 from app.schemas import (
     HoldingSlotAssignRequest,
+    HoldingSlotAssignResponse,
     HoldingSlotCreate,
     HoldingSlotOut,
+    HoldingSlotReleaseRequest,
+    HoldingSlotReleaseResponse,
     HoldingSlotType,
 )
 from app.services import holding_service
@@ -42,14 +45,27 @@ async def create_holding_slot(
 
 @router.post(
     "/assign",
-    response_model=HoldingSlotOut,
-    summary="Assign a booking to an empty BASKET or LOCKER slot (scaffold)",
+    response_model=HoldingSlotAssignResponse,
+    summary="Atomically move a WASH_COMPLETED booking to a BASKET or LOCKER slot and release the machine",
 )
 async def assign_holding_slot(
     payload: HoldingSlotAssignRequest,
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
-) -> HoldingSlotOut:
+) -> HoldingSlotAssignResponse:
     try:
         return await holding_service.assign_booking_to_holding_slot(db, payload)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post(
+    "/{slot_code}/release",
+    response_model=HoldingSlotReleaseResponse,
+    summary="Release an occupied BASKET or LOCKER slot (verifies 4-digit PIN for LOCKER) and complete booking",
+)
+async def release_holding_slot(
+    slot_code: str,
+    payload: HoldingSlotReleaseRequest,
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> HoldingSlotReleaseResponse:
+    return await holding_service.release_holding_slot(db, slot_code, payload)

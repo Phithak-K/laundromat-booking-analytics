@@ -44,6 +44,11 @@ export type TelemetryEventType =
   | "DOOR_OPENED"
   | "FAULT";
 
+export type ElectricityRateMode = "FLAT" | "TOU";
+export type TariffApplied = "FLAT" | "TOU_ON_PEAK" | "TOU_OFF_PEAK";
+export type CostSource = "TELEMETRY" | "ESTIMATED";
+export type CongestionLevel = "LOW" | "MEDIUM" | "HIGH";
+
 export interface MongoHealthStatus {
   connected: boolean;
   replica_set: string | null;
@@ -70,17 +75,37 @@ export interface HealthResponse {
   websocket: WebSocketHealthStatus;
 }
 
+export interface StoreSettingsOut {
+  id: string;
+  electricity_rate_mode: ElectricityRateMode;
+  flat_rate_per_kwh_thb: DecimalString;
+  tou_on_peak_rate_per_kwh_thb: DecimalString;
+  tou_off_peak_rate_per_kwh_thb: DecimalString;
+  water_rate_per_m3_thb: DecimalString;
+  holding_grace_period_minutes: number;
+  updated_at: IsoDateString;
+}
+
+export interface StoreSettingsUpdate {
+  electricity_rate_mode?: ElectricityRateMode;
+  flat_rate_per_kwh_thb?: DecimalString;
+  tou_on_peak_rate_per_kwh_thb?: DecimalString;
+  tou_off_peak_rate_per_kwh_thb?: DecimalString;
+  water_rate_per_m3_thb?: DecimalString;
+  holding_grace_period_minutes?: number;
+}
+
 export interface MachinePricing {
   base_price_thb: DecimalString;
   warm_surcharge_thb: DecimalString;
   hot_surcharge_thb: DecimalString;
-  overtime_per_min_thb: DecimalString;
 }
 
 export interface MachineEnergyProfile {
-  rated_kwh_per_cycle: DecimalString;
+  cold_kwh_per_cycle: DecimalString;
+  warm_kwh_per_cycle: DecimalString;
+  hot_kwh_per_cycle: DecimalString;
   water_liters_per_cycle: DecimalString;
-  electricity_cost_per_kwh_thb: DecimalString;
 }
 
 export interface MachineOut {
@@ -93,6 +118,8 @@ export interface MachineOut {
   supported_temps: WaterTemperature[];
   pricing: MachinePricing;
   energy_profile: MachineEnergyProfile;
+  cycle_count: number;
+  maintenance_threshold_cycles: number;
   current_booking_id: ObjectIdString | null;
   updated_at: IsoDateString;
 }
@@ -105,6 +132,7 @@ export interface MachineCreate {
   supported_temps: WaterTemperature[];
   pricing: MachinePricing;
   energy_profile: MachineEnergyProfile;
+  maintenance_threshold_cycles?: number;
 }
 
 export interface MachineUpdate {
@@ -112,14 +140,26 @@ export interface MachineUpdate {
   status?: MachineStatus;
   pricing?: MachinePricing;
   energy_profile?: MachineEnergyProfile;
+  maintenance_threshold_cycles?: number;
 }
 
 export interface PricingSnapshot {
   base_price_thb: DecimalString;
   temp_surcharge_thb: DecimalString;
-  overtime_fee_thb: DecimalString;
+  estimated_electricity_cost_thb: DecimalString;
+  estimated_water_cost_thb: DecimalString;
   estimated_energy_cost_thb: DecimalString;
   total_thb: DecimalString;
+}
+
+export interface ActualCostSnapshot {
+  actual_kwh: DecimalString;
+  actual_electricity_cost_thb: DecimalString;
+  water_cost_thb: DecimalString;
+  total_utility_cost_thb: DecimalString;
+  gross_margin_thb: DecimalString;
+  tariff_applied: TariffApplied;
+  cost_source: CostSource;
 }
 
 export interface BookingCreate {
@@ -143,10 +183,20 @@ export interface BookingOut {
   water_temp: WaterTemperature;
   status: BookingStatus;
   pricing_snapshot: PricingSnapshot;
+  actual_cost: ActualCostSnapshot | null;
   holding_slot_code: string | null;
   hold_expires_at: IsoDateString | null;
+  started_at: IsoDateString | null;
+  wash_completed_at: IsoDateString | null;
+  holding_moved_at: IsoDateString | null;
+  picked_up_at: IsoDateString | null;
   created_at: IsoDateString;
   updated_at: IsoDateString;
+}
+
+export interface ExpireHoldsResponse {
+  expired_count: number;
+  released_machine_ids: ObjectIdString[];
 }
 
 export interface HoldingSlotCreate {
@@ -158,6 +208,11 @@ export interface HoldingSlotCreate {
 export interface HoldingSlotAssignRequest {
   booking_id: ObjectIdString;
   slot_code: string;
+}
+
+export interface HoldingSlotReleaseRequest {
+  pin?: string | null;
+  manual_override?: boolean;
 }
 
 export interface HoldingSlotOut {
@@ -174,6 +229,19 @@ export interface HoldingSlotOut {
   updated_at: IsoDateString;
 }
 
+export interface HoldingSlotAssignResponse {
+  slot: HoldingSlotOut;
+  booking_id: ObjectIdString;
+  machine_released: boolean;
+  one_time_pin: string | null;
+}
+
+export interface HoldingSlotReleaseResponse {
+  slot: HoldingSlotOut;
+  completed_booking_id: ObjectIdString | null;
+  released_via_override: boolean;
+}
+
 export interface TelemetryEmitRequest {
   machine_id: ObjectIdString;
   event_type: TelemetryEventType;
@@ -181,7 +249,8 @@ export interface TelemetryEmitRequest {
   water_temp_c: DecimalString;
   drum_rpm: number;
   remaining_seconds: number;
-  estimated_cost_delta_thb: DecimalString;
+  duration_seconds?: number;
+  estimated_cost_delta_thb?: DecimalString | null;
   target_machine_status?: MachineStatus | null;
 }
 
@@ -199,7 +268,40 @@ export interface TelemetryRecordOut {
   water_temp_c: DecimalString;
   drum_rpm: number;
   remaining_seconds: number;
+  duration_seconds: number;
+  energy_kwh_delta: DecimalString;
   estimated_cost_delta_thb: DecimalString;
+}
+
+export interface AutoCycleRequest {
+  machine_id: ObjectIdString;
+  water_temp: WaterTemperature;
+  step_delay_ms?: number;
+  booking_id?: ObjectIdString | null;
+}
+
+export interface AutoCycleResponse {
+  machine_id: ObjectIdString;
+  machine_code: string;
+  water_temp: WaterTemperature;
+  steps_emitted: number;
+  total_kwh: DecimalString;
+  total_electricity_cost_thb: DecimalString;
+  tariff_applied: TariffApplied;
+  final_machine_status: MachineStatus;
+  updated_booking_id: ObjectIdString | null;
+}
+
+export interface HistoricalSeedRequest {
+  days?: number;
+  clear_existing_demo?: boolean;
+}
+
+export interface HistoricalSeedResponse {
+  days_generated: number;
+  bookings_inserted: number;
+  telemetry_inserted: number;
+  skipped_existing: boolean;
 }
 
 export interface TemperatureBreakdownItem {
@@ -207,7 +309,10 @@ export interface TemperatureBreakdownItem {
   booking_count: number;
   gross_revenue_thb: DecimalString;
   estimated_energy_cost_thb: DecimalString;
+  actual_kwh: DecimalString;
+  actual_utility_cost_thb: DecimalString;
   estimated_margin_thb: DecimalString;
+  gross_margin_thb: DecimalString;
 }
 
 export interface AnalyticsSummaryOut {
@@ -216,9 +321,13 @@ export interface AnalyticsSummaryOut {
   available_machines: number;
   active_bookings: number;
   occupied_holding_slots: number;
+  holding_transfer_count: number;
+  avg_pickup_wait_minutes: DecimalString | null;
   telemetry_points_24h: number;
   gross_revenue_thb: DecimalString;
   estimated_energy_cost_thb: DecimalString;
+  actual_utility_cost_thb: DecimalString;
+  gross_margin_thb: DecimalString;
   pipeline_status: string;
   todo_notes: string[];
 }
@@ -228,4 +337,40 @@ export interface TemperatureAnalyticsOut {
   items: TemperatureBreakdownItem[];
   pipeline_status: string;
   todo_note: string;
+}
+
+export interface DailyForecastPoint {
+  date: string;
+  projected_revenue_thb: DecimalString;
+  revenue_low_thb: DecimalString;
+  revenue_high_thb: DecimalString;
+  projected_utility_cost_thb: DecimalString;
+  projected_gross_margin_thb: DecimalString;
+}
+
+export interface PeakHourSlot {
+  day_of_week: number;
+  day_label: string;
+  hour: number;
+  avg_bookings: DecimalString;
+  congestion_level: CongestionLevel;
+}
+
+export interface MaintenanceProjection {
+  machine_code: string;
+  machine_type: MachineType;
+  cycle_count: number;
+  maintenance_threshold_cycles: number;
+  avg_cycles_per_day: DecimalString;
+  estimated_days_remaining: number | null;
+}
+
+export interface AnalyticsForecastOut {
+  generated_at: IsoDateString;
+  method: string;
+  history_days_used: number;
+  caveat: string;
+  next_7_days: DailyForecastPoint[];
+  peak_hours: PeakHourSlot[];
+  maintenance_projections: MaintenanceProjection[];
 }

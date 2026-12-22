@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import Settings, get_settings
 from app.db import DatabaseManager
-from app.routes import analytics, bookings, health, holding, machines, simulator
+from app.routes import analytics, bookings, health, holding, machines, settings as settings_route, simulator
 from app.seed import seed_initial_data
 from app.services.ws_manager import WebSocketManager
 
@@ -84,6 +84,7 @@ def create_app() -> FastAPI:
         return response
 
     app.include_router(health.router)
+    app.include_router(settings_route.router)
     app.include_router(machines.router)
     app.include_router(bookings.router)
     app.include_router(holding.router)

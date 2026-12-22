@@ -1,19 +1,30 @@
 import type {
+  AnalyticsForecastOut,
   AnalyticsSummaryOut,
+  AutoCycleRequest,
+  AutoCycleResponse,
   BookingCreate,
   BookingOut,
   BookingStatus,
   BookingTransitionRequest,
+  ExpireHoldsResponse,
   HealthResponse,
+  HistoricalSeedRequest,
+  HistoricalSeedResponse,
   HoldingSlotAssignRequest,
+  HoldingSlotAssignResponse,
   HoldingSlotCreate,
   HoldingSlotOut,
+  HoldingSlotReleaseRequest,
+  HoldingSlotReleaseResponse,
   HoldingSlotType,
   MachineCreate,
   MachineOut,
   MachineStatus,
   MachineType,
   MachineUpdate,
+  StoreSettingsOut,
+  StoreSettingsUpdate,
   TelemetryEmitRequest,
   TelemetryRecordOut,
   TemperatureAnalyticsOut,
@@ -97,6 +108,19 @@ export function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/api/health");
 }
 
+export function getStoreSettings(): Promise<StoreSettingsOut> {
+  return requestJson<StoreSettingsOut>("/api/settings");
+}
+
+export function updateStoreSettings(
+  payload: StoreSettingsUpdate
+): Promise<StoreSettingsOut> {
+  return requestJson<StoreSettingsOut>("/api/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function listMachines(params?: {
   machine_type?: MachineType;
   status?: MachineStatus;
@@ -161,6 +185,12 @@ export function transitionBooking(
   });
 }
 
+export function expireStaleHolds(): Promise<ExpireHoldsResponse> {
+  return requestJson<ExpireHoldsResponse>("/api/bookings/expire-holds", {
+    method: "POST",
+  });
+}
+
 export function listHoldingSlots(params?: {
   slot_type?: HoldingSlotType;
 }): Promise<HoldingSlotOut[]> {
@@ -183,11 +213,24 @@ export function createHoldingSlot(
 
 export function assignHoldingSlot(
   payload: HoldingSlotAssignRequest
-): Promise<HoldingSlotOut> {
-  return requestJson<HoldingSlotOut>("/api/holding-slots/assign", {
+): Promise<HoldingSlotAssignResponse> {
+  return requestJson<HoldingSlotAssignResponse>("/api/holding-slots/assign", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function releaseHoldingSlot(
+  slotCode: string,
+  payload: HoldingSlotReleaseRequest
+): Promise<HoldingSlotReleaseResponse> {
+  return requestJson<HoldingSlotReleaseResponse>(
+    `/api/holding-slots/${encodeURIComponent(slotCode)}/release`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export function listRecentTelemetry(params?: {
@@ -214,10 +257,32 @@ export function emitTelemetry(
   });
 }
 
+export function runAutoCycle(payload: AutoCycleRequest): Promise<AutoCycleResponse> {
+  return requestJson<AutoCycleResponse>("/api/simulator/auto-cycle", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function getAnalyticsSummary(): Promise<AnalyticsSummaryOut> {
   return requestJson<AnalyticsSummaryOut>("/api/analytics/summary");
 }
 
 export function getRevenueByTemperature(): Promise<TemperatureAnalyticsOut> {
   return requestJson<TemperatureAnalyticsOut>("/api/analytics/revenue-by-temperature");
+}
+
+export function getAnalyticsForecast(historyDays = 30): Promise<AnalyticsForecastOut> {
+  return requestJson<AnalyticsForecastOut>(
+    `/api/analytics/forecast?history_days=${encodeURIComponent(String(historyDays))}`
+  );
+}
+
+export function seedHistoricalDemo(
+  payload?: HistoricalSeedRequest
+): Promise<HistoricalSeedResponse> {
+  return requestJson<HistoricalSeedResponse>("/api/analytics/seed-history", {
+    method: "POST",
+    body: JSON.stringify(payload ?? { days: 21, clear_existing_demo: false }),
+  });
 }

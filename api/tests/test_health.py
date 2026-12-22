@@ -104,7 +104,6 @@ def test_machine_schema_rejects_binary_float_for_money() -> None:
             base_price_thb=40.5,  # type: ignore[arg-type]
             warm_surcharge_thb=Decimal("10.00"),
             hot_surcharge_thb=Decimal("20.00"),
-            overtime_per_min_thb=Decimal("2.00"),
         )
 
 
@@ -118,20 +117,20 @@ def test_machine_create_serializes_decimals_as_fixed_strings() -> None:
             base_price_thb=Decimal("40"),
             warm_surcharge_thb=Decimal("10.5"),
             hot_surcharge_thb=Decimal("20"),
-            overtime_per_min_thb=Decimal("2"),
         ),
         energy_profile=MachineEnergyProfile(
-            rated_kwh_per_cycle=Decimal("0.85"),
-            water_liters_per_cycle=Decimal("50"),
-            electricity_cost_per_kwh_thb=Decimal("4.5"),
+            cold_kwh_per_cycle=Decimal("0.25"),
+            warm_kwh_per_cycle=Decimal("0.85"),
+            hot_kwh_per_cycle=Decimal("1.5"),
+            water_liters_per_cycle=Decimal("75"),
         ),
     )
 
     dumped = json.loads(payload.model_dump_json())
     assert dumped["pricing"]["base_price_thb"] == "40.00"
     assert dumped["pricing"]["warm_surcharge_thb"] == "10.50"
-    assert dumped["energy_profile"]["rated_kwh_per_cycle"] == "0.8500"
-    assert dumped["energy_profile"]["electricity_cost_per_kwh_thb"] == "4.5000"
+    assert dumped["energy_profile"]["warm_kwh_per_cycle"] == "0.8500"
+    assert dumped["energy_profile"]["water_liters_per_cycle"] == "75.0000"
 
 
 def test_pricing_service_decimal_precision_and_transitions() -> None:
@@ -139,19 +138,23 @@ def test_pricing_service_decimal_precision_and_transitions() -> None:
         base_price_thb=Decimal("50.00"),
         warm_surcharge_thb=Decimal("10.00"),
         hot_surcharge_thb=Decimal("20.00"),
-        overtime_per_min_thb=Decimal("2.50"),
     )
     energy = MachineEnergyProfile(
-        rated_kwh_per_cycle=Decimal("0.9500"),
-        water_liters_per_cycle=Decimal("62.0000"),
-        electricity_cost_per_kwh_thb=Decimal("4.5000"),
+        cold_kwh_per_cycle=Decimal("0.2800"),
+        warm_kwh_per_cycle=Decimal("0.9000"),
+        hot_kwh_per_cycle=Decimal("1.6500"),
+        water_liters_per_cycle=Decimal("105.0000"),
     )
 
     snapshot = calculate_initial_pricing_snapshot(pricing, energy, WaterTemperature.HOT)
     assert snapshot.base_price_thb == Decimal("50.00")
     assert snapshot.temp_surcharge_thb == Decimal("20.00")
-    assert snapshot.estimated_energy_cost_thb == Decimal("4.28")
+    # Default FLAT 4.50 THB/kWh * 1.65 kWh = 7.43 THB; water 105L/1000 * 22 = 2.31 THB -> total 9.74 THB
+    assert snapshot.estimated_electricity_cost_thb == Decimal("7.43")
+    assert snapshot.estimated_water_cost_thb == Decimal("2.31")
+    assert snapshot.estimated_energy_cost_thb == Decimal("9.74")
     assert snapshot.total_thb == Decimal("70.00")
+    assert not hasattr(snapshot, "overtime_fee_thb")
 
     assert BookingStatus.MOVED_TO_HOLDING in ALLOWED_BOOKING_TRANSITIONS[BookingStatus.WASH_COMPLETED]
     assert BookingStatus.RUNNING not in ALLOWED_BOOKING_TRANSITIONS[BookingStatus.COMPLETED]

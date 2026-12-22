@@ -1,4 +1,4 @@
-"""Booking lifecycle routes with strict state-transition contract."""
+"""Booking lifecycle routes with atomic hold locks, TTL sweep, and state transitions."""
 
 from __future__ import annotations
 
@@ -14,26 +14,33 @@ from app.schemas import (
     BookingOut,
     BookingStatus,
     BookingTransitionRequest,
+    ExpireHoldsResponse,
 )
 from app.services import booking_service
 
 router = APIRouter(prefix="/api/bookings", tags=["bookings"])
 
 
-@router.get("", response_model=list[BookingOut], summary="List bookings")
+@router.get("", response_model=list[BookingOut], summary="List bookings (auto-expiring stale 5-minute holds)")
 async def list_bookings(
     booking_status: BookingStatus | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
+    db_manager: DatabaseManager = Depends(get_db_manager),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> list[BookingOut]:
-    return await booking_service.list_bookings(db, status_filter=booking_status, limit=limit)
+    return await booking_service.list_bookings(
+        db,
+        db_manager.redis,
+        status_filter=booking_status,
+        limit=limit,
+    )
 
 
 @router.post(
     "",
     response_model=BookingOut,
     status_code=status.HTTP_201_CREATED,
-    summary="Create a machine booking (scaffold reservation contract)",
+    summary="Create a 5-minute held booking (Redis SET NX EX + atomic MongoDB lock)",
 )
 async def create_booking(
     payload: BookingCreate,
@@ -52,6 +59,18 @@ async def create_booking(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
+@router.post(
+    "/expire-holds",
+    response_model=ExpireHoldsResponse,
+    summary="Expire all unclaimed RESERVED bookings whose 5-minute TTL has elapsed",
+)
+async def expire_stale_holds(
+    db_manager: DatabaseManager = Depends(get_db_manager),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> ExpireHoldsResponse:
+    return await booking_service.expire_stale_holds(db, db_manager.redis)
+
+
 @router.patch(
     "/{booking_id}",
     response_model=BookingOut,
@@ -60,9 +79,15 @@ async def create_booking(
 async def transition_booking(
     booking_id: str,
     payload: BookingTransitionRequest,
+    db_manager: DatabaseManager = Depends(get_db_manager),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> BookingOut:
     try:
-        return await booking_service.transition_booking_status(db, booking_id, payload)
+        return await booking_service.transition_booking_status(
+            db,
+            db_manager.redis,
+            booking_id,
+            payload,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc

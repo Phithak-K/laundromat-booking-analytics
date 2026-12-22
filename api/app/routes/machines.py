@@ -9,7 +9,7 @@ from pymongo import ASCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
-from app.db import get_mongo_db
+from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
     MachineCreate,
     MachineOut,
@@ -17,6 +17,7 @@ from app.schemas import (
     MachineType,
     MachineUpdate,
 )
+from app.services import booking_service
 from app.utils.serializers import (
     prepare_mongo_doc,
     serialize_mongo_doc,
@@ -31,8 +32,11 @@ router = APIRouter(prefix="/api/machines", tags=["machines"])
 async def list_machines(
     machine_type: MachineType | None = Query(default=None),
     machine_status: MachineStatus | None = Query(default=None, alias="status"),
+    db_manager: DatabaseManager = Depends(get_db_manager),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> list[MachineOut]:
+    await booking_service.expire_stale_holds(db, db_manager.redis)
+
     query: dict[str, Any] = {}
     if machine_type is not None:
         query["machine_type"] = machine_type.value
@@ -67,6 +71,8 @@ async def create_machine(
         "supported_temps": [t.value for t in payload.supported_temps],
         "pricing": payload.pricing.model_dump(),
         "energy_profile": payload.energy_profile.model_dump(),
+        "cycle_count": 0,
+        "maintenance_threshold_cycles": payload.maintenance_threshold_cycles,
         "current_booking_id": None,
         "updated_at": now,
     }
@@ -106,6 +112,8 @@ async def update_machine(
         updates["pricing"] = payload.pricing.model_dump()
     if payload.energy_profile is not None:
         updates["energy_profile"] = payload.energy_profile.model_dump()
+    if payload.maintenance_threshold_cycles is not None:
+        updates["maintenance_threshold_cycles"] = payload.maintenance_threshold_cycles
 
     if not updates:
         raise HTTPException(

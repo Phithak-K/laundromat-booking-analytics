@@ -41,6 +41,146 @@ ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC: dict[str, Any] = {
     "partialFilterExpression": ACTIVE_BOOKINGS_PARTIAL_FILTER,
 }
 
+# Database-level MongoDB $jsonSchema validators for core document collections
+COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    "machines": {
+        "bsonType": "object",
+        "required": [
+            "code",
+            "label",
+            "machine_type",
+            "capacity_kg",
+            "status",
+            "pricing",
+            "energy_profile",
+            "cycle_count",
+            "updated_at",
+        ],
+        "properties": {
+            "code": {"bsonType": "string", "minLength": 2, "maxLength": 20},
+            "label": {"bsonType": "string", "minLength": 2, "maxLength": 80},
+            "machine_type": {"enum": ["WASHER", "DRYER"]},
+            "capacity_kg": {"bsonType": "int", "minimum": 5, "maximum": 50},
+            "status": {
+                "enum": [
+                    "AVAILABLE",
+                    "RESERVED",
+                    "RUNNING",
+                    "WASH_COMPLETED",
+                    "OFFLINE",
+                    "MAINTENANCE",
+                ]
+            },
+            "cycle_count": {"bsonType": "int", "minimum": 0},
+            "maintenance_threshold_cycles": {"bsonType": "int", "minimum": 10},
+            "pricing": {
+                "bsonType": "object",
+                "required": ["base_price_thb", "warm_surcharge_thb", "hot_surcharge_thb"],
+                "properties": {
+                    "base_price_thb": {"bsonType": "decimal"},
+                    "warm_surcharge_thb": {"bsonType": "decimal"},
+                    "hot_surcharge_thb": {"bsonType": "decimal"},
+                },
+            },
+            "energy_profile": {
+                "bsonType": "object",
+                "required": [
+                    "cold_kwh_per_cycle",
+                    "warm_kwh_per_cycle",
+                    "hot_kwh_per_cycle",
+                    "water_liters_per_cycle",
+                ],
+                "properties": {
+                    "cold_kwh_per_cycle": {"bsonType": "decimal"},
+                    "warm_kwh_per_cycle": {"bsonType": "decimal"},
+                    "hot_kwh_per_cycle": {"bsonType": "decimal"},
+                    "water_liters_per_cycle": {"bsonType": "decimal"},
+                },
+            },
+        },
+    },
+    "bookings": {
+        "bsonType": "object",
+        "required": [
+            "booking_code",
+            "machine_id",
+            "machine_code",
+            "customer_alias",
+            "water_temp",
+            "status",
+            "pricing_snapshot",
+            "created_at",
+            "updated_at",
+        ],
+        "properties": {
+            "booking_code": {"bsonType": "string", "minLength": 4},
+            "machine_id": {"bsonType": "objectId"},
+            "machine_code": {"bsonType": "string"},
+            "customer_alias": {"bsonType": "string", "minLength": 2, "maxLength": 60},
+            "water_temp": {"enum": ["COLD", "WARM", "HOT"]},
+            "status": {
+                "enum": [
+                    "RESERVED",
+                    "CHECKED_IN",
+                    "RUNNING",
+                    "WASH_COMPLETED",
+                    "MOVED_TO_HOLDING",
+                    "COMPLETED",
+                    "CANCELLED",
+                    "EXPIRED",
+                ]
+            },
+            "pricing_snapshot": {
+                "bsonType": "object",
+                "required": [
+                    "base_price_thb",
+                    "temp_surcharge_thb",
+                    "estimated_energy_cost_thb",
+                    "total_thb",
+                ],
+                "properties": {
+                    "base_price_thb": {"bsonType": "decimal"},
+                    "temp_surcharge_thb": {"bsonType": "decimal"},
+                    "estimated_energy_cost_thb": {"bsonType": "decimal"},
+                    "total_thb": {"bsonType": "decimal"},
+                },
+            },
+        },
+    },
+    "holding_slots": {
+        "bsonType": "object",
+        "required": ["slot_code", "slot_type", "zone", "status", "updated_at"],
+        "properties": {
+            "slot_code": {"bsonType": "string", "minLength": 2, "maxLength": 20},
+            "slot_type": {"enum": ["BASKET", "LOCKER"]},
+            "zone": {"bsonType": "string", "minLength": 2, "maxLength": 60},
+            "status": {"enum": ["EMPTY", "OCCUPIED", "MAINTENANCE"]},
+            "pin_hash": {"bsonType": ["string", "null"]},
+            "pin_expires_at": {"bsonType": ["date", "null"]},
+        },
+    },
+    "store_settings": {
+        "bsonType": "object",
+        "required": [
+            "electricity_rate_mode",
+            "flat_rate_per_kwh_thb",
+            "tou_on_peak_rate_per_kwh_thb",
+            "tou_off_peak_rate_per_kwh_thb",
+            "water_rate_per_m3_thb",
+            "holding_grace_period_minutes",
+            "updated_at",
+        ],
+        "properties": {
+            "electricity_rate_mode": {"enum": ["FLAT", "TOU"]},
+            "flat_rate_per_kwh_thb": {"bsonType": "decimal"},
+            "tou_on_peak_rate_per_kwh_thb": {"bsonType": "decimal"},
+            "tou_off_peak_rate_per_kwh_thb": {"bsonType": "decimal"},
+            "water_rate_per_m3_thb": {"bsonType": "decimal"},
+            "holding_grace_period_minutes": {"bsonType": "int", "minimum": 5, "maximum": 60},
+        },
+    },
+}
+
 
 class DatabaseManager:
     """Lifecycle container for PyMongo AsyncMongoClient and async Redis client."""
@@ -136,6 +276,37 @@ class DatabaseManager:
                 logger.info("Created MongoDB Time-Series collection '%s'.", TELEMETRY_COLLECTION)
             except CollectionInvalid:
                 logger.info("Time-Series collection '%s' already exists.", TELEMETRY_COLLECTION)
+
+        # Provision standard collections and apply MongoDB $jsonSchema validators idempotently
+        for coll_name, json_schema in COLLECTION_JSON_SCHEMAS.items():
+            validator_doc = {"$jsonSchema": json_schema}
+            if coll_name not in existing_collections:
+                try:
+                    await self.db.create_collection(
+                        coll_name,
+                        validator=validator_doc,
+                        validationLevel="moderate",
+                        validationAction="error",
+                    )
+                    logger.info("Created collection '%s' with $jsonSchema validator.", coll_name)
+                except CollectionInvalid:
+                    await self.db.command(
+                        {
+                            "collMod": coll_name,
+                            "validator": validator_doc,
+                            "validationLevel": "moderate",
+                            "validationAction": "error",
+                        }
+                    )
+            else:
+                await self.db.command(
+                    {
+                        "collMod": coll_name,
+                        "validator": validator_doc,
+                        "validationLevel": "moderate",
+                        "validationAction": "error",
+                    }
+                )
 
         # machines indexes
         await self.db.machines.create_index([("code", ASCENDING)], unique=True, name="uq_machines_code")

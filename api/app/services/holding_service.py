@@ -1,19 +1,15 @@
-"""Virtual Holding Basket / Smart Locker service scaffold (Polymorphic Document pattern).
+"""Graceful Turnover holding service (Polymorphic Document + MongoDB Multi-Document ACID Transactions).
 
-Supports two polymorphic variants in `holding_slots`:
+Concept — Graceful Turnover (no overtime penalty fees):
+  After `WASH_COMPLETED` and a configurable grace period (default 15 minutes), unclaimed
+  laundry can be moved into a holding slot so the washer/dryer returns to `AVAILABLE`
+  immediately for the next customer.
+
+Polymorphic variants in `holding_slots`:
   - `BASKET` (default demo flow): staff/attendant moves finished laundry to a numbered basket.
     Omits `pin_hash` and `pin_expires_at` fields in MongoDB.
-  - `LOCKER` (optional self-pickup mode): stores `pin_hash` (salted hash, never plaintext) and
+  - `LOCKER` (optional self-pickup mode): stores salted PBKDF2 `pin_hash` (never plaintext) and
     `pin_expires_at` in MongoDB for 4-digit PIN customer unlock.
-
-TODO(holding-workflow):
-  - Implement atomic multi-document transaction for `WASH_COMPLETED -> MOVED_TO_HOLDING`:
-      1) Transition booking to `MOVED_TO_HOLDING` and attach `holding_slot_code`
-      2) Release the washing machine back to `AVAILABLE` (`current_booking_id = None`)
-      3) Mark holding slot `OCCUPIED`; for `LOCKER` slots generate a CSPRNG 4-digit PIN,
-         persist ONLY salted `pin_hash` + `pin_expires_at`, and return the one-time PIN once.
-  - Implement `POST /api/holding-slots/{slot_code}/release` (attendant confirmation for `BASKET`,
-    constant-time PIN verification for `LOCKER`).
 """
 
 from __future__ import annotations
@@ -22,18 +18,26 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
-from pymongo import ASCENDING
+from pymongo import ASCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
 from app.schemas import (
+    BookingStatus,
     HoldingSlotAssignRequest,
+    HoldingSlotAssignResponse,
     HoldingSlotCreate,
     HoldingSlotOut,
+    HoldingSlotReleaseRequest,
+    HoldingSlotReleaseResponse,
     HoldingSlotStatus,
     HoldingSlotType,
+    MachineStatus,
 )
+from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
 from app.utils.serializers import (
+    ensure_utc,
+    object_id_to_str,
     prepare_mongo_doc,
     serialize_mongo_doc,
     str_to_object_id,
@@ -116,47 +120,199 @@ async def create_holding_slot(
 async def assign_booking_to_holding_slot(
     db: AsyncDatabase[dict[str, Any]],
     payload: HoldingSlotAssignRequest,
-) -> HoldingSlotOut:
-    """Scaffold assignment of a booking to an empty `BASKET` or `LOCKER` slot.
+) -> HoldingSlotAssignResponse:
+    """Atomically move a `WASH_COMPLETED` booking to a `BASKET` or `LOCKER` slot and release the machine.
 
-    TODO(holding-workflow): Enforce `WASH_COMPLETED` state check, run inside a
-    Replica Set transaction, generate & hash a CSPRNG 4-digit PIN for `LOCKER`,
-    and release the machine back to `AVAILABLE`.
+    Executes across 3 collections (`bookings`, `machines`, `holding_slots`) inside a single
+    MongoDB Replica Set multi-document ACID transaction.
     """
     booking_oid = str_to_object_id(payload.booking_id)
-    booking_doc = await db.bookings.find_one({"_id": booking_oid})
-    if booking_doc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found.")
-
-    slot_doc = await db.holding_slots.find_one({"slot_code": payload.slot_code})
-    if slot_doc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Holding slot not found.")
-    if slot_doc.get("status") != HoldingSlotStatus.EMPTY.value:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Holding slot '{payload.slot_code}' is not EMPTY.",
-        )
-
     now = utc_now()
-    slot_type = HoldingSlotType(slot_doc.get("slot_type", HoldingSlotType.BASKET.value))
-    updates: dict[str, Any] = {
-        "status": HoldingSlotStatus.OCCUPIED.value,
-        "current_booking_id": booking_oid,
-        "customer_alias": booking_doc.get("customer_alias"),
-        "occupied_since": now,
-        "updated_at": now,
-    }
-    if slot_type == HoldingSlotType.LOCKER:
-        # TODO(holding-workflow): Replace placeholder with salted hash of CSPRNG 4-digit PIN
-        updates["pin_hash"] = "TODO-SALTED-PIN-HASH"
-        updates["pin_expires_at"] = now + timedelta(hours=LOCKER_PIN_TTL_HOURS)
+    one_time_pin: str | None = None
 
-    await db.holding_slots.update_one(
-        {"_id": slot_doc["_id"]},
-        {"$set": prepare_mongo_doc(updates)},
+    async with db.client.start_session() as session:
+        async with await session.start_transaction():
+            booking_doc = await db.bookings.find_one({"_id": booking_oid}, session=session)
+            if booking_doc is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found.")
+            if booking_doc.get("status") != BookingStatus.WASH_COMPLETED.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Booking {booking_doc.get('booking_code')} must be WASH_COMPLETED "
+                        f"before moving to holding (current: {booking_doc.get('status')})."
+                    ),
+                )
+
+            slot_doc = await db.holding_slots.find_one(
+                {"slot_code": payload.slot_code},
+                session=session,
+            )
+            if slot_doc is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Holding slot not found.")
+            if slot_doc.get("status") != HoldingSlotStatus.EMPTY.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Holding slot '{payload.slot_code}' is not EMPTY.",
+                )
+
+            slot_type = HoldingSlotType(slot_doc.get("slot_type", HoldingSlotType.BASKET.value))
+            slot_updates: dict[str, Any] = {
+                "status": HoldingSlotStatus.OCCUPIED.value,
+                "current_booking_id": booking_oid,
+                "customer_alias": booking_doc.get("customer_alias"),
+                "occupied_since": now,
+                "updated_at": now,
+            }
+            if slot_type == HoldingSlotType.LOCKER:
+                one_time_pin = generate_locker_pin()
+                slot_updates["pin_hash"] = hash_locker_pin(one_time_pin)
+                slot_updates["pin_expires_at"] = now + timedelta(hours=LOCKER_PIN_TTL_HOURS)
+
+            # 1) Claim holding slot atomically inside transaction
+            updated_slot = await db.holding_slots.find_one_and_update(
+                {"_id": slot_doc["_id"], "status": HoldingSlotStatus.EMPTY.value},
+                {"$set": prepare_mongo_doc(slot_updates)},
+                return_document=ReturnDocument.AFTER,
+                session=session,
+            )
+            if updated_slot is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Holding slot '{payload.slot_code}' was claimed concurrently.",
+                )
+
+            # 2) Transition booking WASH_COMPLETED -> MOVED_TO_HOLDING
+            booking_res = await db.bookings.update_one(
+                {"_id": booking_oid, "status": BookingStatus.WASH_COMPLETED.value},
+                {
+                    "$set": prepare_mongo_doc(
+                        {
+                            "status": BookingStatus.MOVED_TO_HOLDING.value,
+                            "holding_slot_code": payload.slot_code,
+                            "holding_moved_at": now,
+                            "updated_at": now,
+                        }
+                    )
+                },
+                session=session,
+            )
+            if booking_res.modified_count == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Booking state changed concurrently during holding transfer.",
+                )
+
+            # 3) Release washing machine immediately back to AVAILABLE (Graceful Turnover)
+            machine_res = await db.machines.update_one(
+                {"_id": booking_doc["machine_id"]},
+                {
+                    "$set": {
+                        "status": MachineStatus.AVAILABLE.value,
+                        "current_booking_id": None,
+                        "updated_at": now,
+                    }
+                },
+                session=session,
+            )
+
+    return HoldingSlotAssignResponse(
+        slot=to_holding_slot_out(updated_slot),
+        booking_id=object_id_to_str(booking_oid),
+        machine_released=machine_res.modified_count > 0 or machine_res.matched_count > 0,
+        one_time_pin=one_time_pin,
     )
 
-    updated_slot = await db.holding_slots.find_one({"_id": slot_doc["_id"]})
-    if updated_slot is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Holding slot missing after update.")
-    return to_holding_slot_out(updated_slot)
+
+async def release_holding_slot(
+    db: AsyncDatabase[dict[str, Any]],
+    slot_code: str,
+    payload: HoldingSlotReleaseRequest,
+) -> HoldingSlotReleaseResponse:
+    """Atomically release an `OCCUPIED` holding slot and mark its linked booking `COMPLETED`.
+
+    - `BASKET`: completes directly on attendant/customer pickup confirmation.
+    - `LOCKER`: requires valid, non-expired 4-digit PIN (verified in constant time against
+      `pin_hash`), unless `manual_override=True` is passed for owner recovery.
+    """
+    now = utc_now()
+
+    async with db.client.start_session() as session:
+        async with await session.start_transaction():
+            slot_doc = await db.holding_slots.find_one({"slot_code": slot_code}, session=session)
+            if slot_doc is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Holding slot not found.")
+            if slot_doc.get("status") != HoldingSlotStatus.OCCUPIED.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Holding slot '{slot_code}' is not OCCUPIED (current: {slot_doc.get('status')}).",
+                )
+
+            slot_type = HoldingSlotType(slot_doc.get("slot_type", HoldingSlotType.BASKET.value))
+            if slot_type == HoldingSlotType.LOCKER and not payload.manual_override:
+                if not payload.pin:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="A 4-digit PIN is required to unlock a LOCKER slot (or use owner manual_override).",
+                    )
+                pin_expires_at = slot_doc.get("pin_expires_at")
+                if isinstance(pin_expires_at, datetime) and ensure_utc(pin_expires_at) < now:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Locker PIN has expired; please contact the shop owner for manual override.",
+                    )
+                if not verify_locker_pin(payload.pin, slot_doc.get("pin_hash")):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Invalid 4-digit locker PIN.",
+                    )
+
+            linked_booking_oid = slot_doc.get("current_booking_id")
+            slot_reset: dict[str, Any] = {
+                "status": HoldingSlotStatus.EMPTY.value,
+                "current_booking_id": None,
+                "customer_alias": None,
+                "occupied_since": None,
+                "updated_at": now,
+            }
+            if slot_type == HoldingSlotType.LOCKER:
+                slot_reset["pin_hash"] = None
+                slot_reset["pin_expires_at"] = None
+
+            updated_slot = await db.holding_slots.find_one_and_update(
+                {"_id": slot_doc["_id"], "status": HoldingSlotStatus.OCCUPIED.value},
+                {"$set": prepare_mongo_doc(slot_reset)},
+                return_document=ReturnDocument.AFTER,
+                session=session,
+            )
+            if updated_slot is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Holding slot '{slot_code}' was released concurrently.",
+                )
+
+            completed_booking_id: str | None = None
+            if linked_booking_oid is not None:
+                await db.bookings.update_one(
+                    {
+                        "_id": linked_booking_oid,
+                        "status": BookingStatus.MOVED_TO_HOLDING.value,
+                    },
+                    {
+                        "$set": prepare_mongo_doc(
+                            {
+                                "status": BookingStatus.COMPLETED.value,
+                                "picked_up_at": now,
+                                "updated_at": now,
+                            }
+                        )
+                    },
+                    session=session,
+                )
+                completed_booking_id = object_id_to_str(linked_booking_oid)
+
+    return HoldingSlotReleaseResponse(
+        slot=to_holding_slot_out(updated_slot),
+        completed_booking_id=completed_booking_id,
+        released_via_override=payload.manual_override,
+    )

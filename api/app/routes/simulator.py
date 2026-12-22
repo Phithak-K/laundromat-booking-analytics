@@ -7,8 +7,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pymongo.asynchronous.database import AsyncDatabase
 
-from app.db import get_mongo_db
-from app.schemas import TelemetryEmitRequest, TelemetryRecordOut
+from app.db import DatabaseManager, get_db_manager, get_mongo_db
+from app.schemas import (
+    AutoCycleRequest,
+    AutoCycleResponse,
+    TelemetryEmitRequest,
+    TelemetryRecordOut,
+)
 from app.services import simulator_service
 from app.services.ws_manager import WebSocketManager
 
@@ -54,5 +59,27 @@ async def emit_telemetry(
 ) -> TelemetryRecordOut:
     try:
         return await simulator_service.emit_telemetry(db, ws_manager, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post(
+    "/auto-cycle",
+    response_model=AutoCycleResponse,
+    summary="Run a fast compressed 6-step demo wash/dry cycle and reconcile actual telemetry utility cost",
+)
+async def run_auto_cycle(
+    payload: AutoCycleRequest,
+    db_manager: DatabaseManager = Depends(get_db_manager),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+    ws_manager: WebSocketManager = Depends(_get_ws_manager),
+) -> AutoCycleResponse:
+    try:
+        return await simulator_service.run_demo_auto_cycle(
+            db,
+            db_manager.redis,
+            ws_manager,
+            payload,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc

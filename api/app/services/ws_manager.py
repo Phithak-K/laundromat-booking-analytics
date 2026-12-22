@@ -1,24 +1,38 @@
-"""WebSocket hub skeleton designed to bridge MongoDB Change Streams to browser clients."""
+"""WebSocket hub bridging MongoDB Replica Set Change Streams to browser clients.
+
+IMPORTANT:
+  - Change Streams watch ONLY `CHANGE_STREAM_COLLECTIONS` (`machines`, `bookings`, `holding_slots`).
+  - Do NOT open a Change Stream on the Time-Series collection `machine_telemetry`
+    (MongoDB does not support Change Streams on Time-Series collections; telemetry
+    updates are persisted and pushed directly via `broadcast_json` from `simulator_service.py`).
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
 from fastapi import WebSocket
 from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import PyMongoError
+
+from app.utils.serializers import serialize_mongo_doc
 
 logger = logging.getLogger(__name__)
 
 # MongoDB Change Streams are intentionally scoped to standard document collections ONLY.
-# Time-Series collections (`machine_telemetry`) do NOT support Change Streams; simulated
-# telemetry events are persisted by `simulator_service.py` and pushed directly via `broadcast_json`.
 CHANGE_STREAM_COLLECTIONS: tuple[str, ...] = (
     "machines",
     "bookings",
     "holding_slots",
 )
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert serialized MongoDB dicts (Decimals, datetimes) into JSON-safe primitives."""
+    return json.loads(json.dumps(value, default=str))
 
 
 class WebSocketManager:
@@ -27,7 +41,7 @@ class WebSocketManager:
     def __init__(self) -> None:
         self._connections: set[WebSocket] = set()
         self._lock = asyncio.Lock()
-        self._watcher_task: asyncio.Task[None] | None = None
+        self._watcher_tasks: list[asyncio.Task[None]] = []
 
     @property
     def active_connections(self) -> int:
@@ -46,13 +60,14 @@ class WebSocketManager:
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
         """Broadcast a JSON-serializable dict to all connected clients, pruning broken sockets."""
+        safe_payload = _json_safe(payload)
         async with self._lock:
             targets = list(self._connections)
 
         stale: list[WebSocket] = []
         for ws in targets:
             try:
-                await ws.send_json(payload)
+                await ws.send_json(safe_payload)
             except Exception:  # noqa: BLE001
                 stale.append(ws)
 
@@ -61,33 +76,98 @@ class WebSocketManager:
                 for ws in stale:
                     self._connections.discard(ws)
 
-    async def start_change_stream_watcher(self, db: AsyncDatabase[dict[str, Any]] | None) -> None:
-        """Placeholder hook for MongoDB Replica Set Change Streams fan-out.
-
-        IMPORTANT:
-          - Watch ONLY `CHANGE_STREAM_COLLECTIONS` (`machines`, `bookings`, `holding_slots`).
-          - Do NOT open a Change Stream on the Time-Series collection `machine_telemetry`
-            (MongoDB does not support Change Streams on Time-Series collections; telemetry
-            updates are pushed straight to this hub from `simulator_service.py`).
-
-        TODO(nosql-realtime):
-          - Launch resilient background tasks watching `machines`, `bookings`, and `holding_slots`
-            with `full_document="updateLookup"` and a persisted resume token.
-          - Normalize BSON ObjectId/Decimal128 payloads via `serialize_mongo_doc` and call
-            `self.broadcast_json(...)` on status changes so `/book` and `/owner` update in real time.
-        """
-        _ = db
-        logger.info("WebSocket hub ready (MongoDB Change Streams watcher deferred to next phase).")
-
-    async def stop_change_stream_watcher(self) -> None:
-        """Cancel background Change Stream task if running and close active sockets."""
-        if self._watcher_task is not None and not self._watcher_task.done():
-            self._watcher_task.cancel()
+    async def _watch_single_collection(
+        self,
+        db: AsyncDatabase[dict[str, Any]],
+        collection_name: str,
+    ) -> None:
+        """Watch a single standard document collection with resume-token retry."""
+        resume_token: dict[str, Any] | None = None
+        while True:
             try:
-                await self._watcher_task
+                watch_kwargs: dict[str, Any] = {
+                    "full_document": "updateLookup",
+                    "max_await_time_ms": 2000,
+                }
+                if resume_token is not None:
+                    watch_kwargs["resume_after"] = resume_token
+
+                async with await db[collection_name].watch(**watch_kwargs) as stream:
+                    logger.info("MongoDB Change Stream active on '%s'.", collection_name)
+                    async for change in stream:
+                        resume_token = change.get("_id")
+                        full_doc = change.get("fullDocument")
+                        serialized_doc = (
+                            serialize_mongo_doc(full_doc) if isinstance(full_doc, dict) else None
+                        )
+                        # Strip internal `pin_hash` if present on `holding_slots`
+                        if isinstance(serialized_doc, dict) and "pin_hash" in serialized_doc:
+                            serialized_doc["has_pin"] = bool(serialized_doc.pop("pin_hash"))
+
+                        await self.broadcast_json(
+                            {
+                                "type": "change_stream",
+                                "collection": collection_name,
+                                "operation": str(change.get("operationType", "unknown")),
+                                "document": serialized_doc,
+                            }
+                        )
+            except asyncio.CancelledError:
+                logger.info("Stopping MongoDB Change Stream watcher on '%s'.", collection_name)
+                raise
+            except PyMongoError as exc:
+                logger.warning(
+                    "Change Stream error on '%s' (%s); retrying in 3s...",
+                    collection_name,
+                    exc,
+                )
+                await asyncio.sleep(3.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Unexpected Change Stream error on '%s' (%s); retrying in 5s...",
+                    collection_name,
+                    exc,
+                )
+                await asyncio.sleep(5.0)
+
+    async def start_change_stream_watcher(self, db: AsyncDatabase[dict[str, Any]] | None) -> None:
+        """Start resilient MongoDB Change Streams on `machines`, `bookings`, and `holding_slots`."""
+        if db is None:
+            logger.info("Skipping Change Stream watchers because MongoDB is unavailable.")
+            return
+
+        try:
+            hello = await db.command("hello")
+            if not (hello.get("setName") and hello.get("isWritablePrimary")):
+                logger.info("Skipping Change Stream watchers because Replica Set PRIMARY is not active.")
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Skipping Change Stream watchers (%s).", exc)
+            return
+
+        await self.stop_change_stream_watcher(close_sockets=False)
+        for coll_name in CHANGE_STREAM_COLLECTIONS:
+            task = asyncio.create_task(
+                self._watch_single_collection(db, coll_name),
+                name=f"change-stream-{coll_name}",
+            )
+            self._watcher_tasks.append(task)
+        logger.info("Started MongoDB Change Stream watchers for %s.", ", ".join(CHANGE_STREAM_COLLECTIONS))
+
+    async def stop_change_stream_watcher(self, *, close_sockets: bool = True) -> None:
+        """Cancel background Change Stream tasks and optionally close active sockets."""
+        for task in self._watcher_tasks:
+            if not task.done():
+                task.cancel()
+        for task in self._watcher_tasks:
+            try:
+                await task
             except asyncio.CancelledError:
                 pass
-        self._watcher_task = None
+        self._watcher_tasks.clear()
+
+        if not close_sockets:
+            return
 
         async with self._lock:
             sockets = list(self._connections)

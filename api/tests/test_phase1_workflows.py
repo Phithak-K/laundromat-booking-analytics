@@ -1,0 +1,493 @@
+"""Phase 1 workflow tests: Redis TTL hold locks, atomic booking, $inc cycle_count,
+$jsonSchema validators, and Graceful Turnover multi-document ACID transactions.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import timedelta
+from decimal import Decimal
+import json
+from typing import Any
+
+from bson import ObjectId
+from fastapi import HTTPException
+import pytest
+
+from app.db import COLLECTION_JSON_SCHEMAS, TELEMETRY_COLLECTION
+from app.schemas import (
+    BookingCreate,
+    BookingStatus,
+    BookingTransitionRequest,
+    HoldingSlotAssignRequest,
+    HoldingSlotReleaseRequest,
+    HoldingSlotStatus,
+    HoldingSlotType,
+    MachineStatus,
+    MachineType,
+    WaterTemperature,
+)
+from app.services import booking_service, holding_service, settings_service
+from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
+from app.utils.serializers import prepare_mongo_doc, utc_now
+
+
+# ---------------------------------------------------------------------------
+# Lightweight in-memory Async MongoDB + Redis fakes for deterministic unit tests
+# ---------------------------------------------------------------------------
+
+
+def _matches_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
+    for key, cond in flt.items():
+        val = doc.get(key)
+        if isinstance(cond, dict):
+            for op, target in cond.items():
+                if op == "$lte":
+                    if val is None or not (val <= target):
+                        return False
+                elif op == "$gte":
+                    if val is None or not (val >= target):
+                        return False
+                elif op == "$in":
+                    if val not in target:
+                        return False
+                elif op == "$nin":
+                    if val in target:
+                        return False
+                else:
+                    raise NotImplementedError(f"Unsupported operator in test fake: {op}")
+        else:
+            if val != cond:
+                return False
+    return True
+
+
+def _apply_update(doc: dict[str, Any], update: dict[str, Any]) -> None:
+    if "$set" in update:
+        for key, value in update["$set"].items():
+            doc[key] = value
+    if "$inc" in update:
+        for key, delta in update["$inc"].items():
+            doc[key] = int(doc.get(key, 0)) + int(delta)
+
+
+class _FakeInsertResult:
+    def __init__(self, inserted_id: ObjectId) -> None:
+        self.inserted_id = inserted_id
+
+
+class _FakeUpdateResult:
+    def __init__(self, matched_count: int, modified_count: int) -> None:
+        self.matched_count = matched_count
+        self.modified_count = modified_count
+
+
+class _FakeCursor:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+
+    def sort(self, field: str, direction: int) -> _FakeCursor:
+        self._docs.sort(key=lambda d: d.get(field), reverse=(direction < 0))
+        return self
+
+    def limit(self, count: int) -> _FakeCursor:
+        self._docs = self._docs[:count]
+        return self
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        return deepcopy(self._docs[:length] if length is not None else self._docs)
+
+
+class _FakeCollection:
+    def __init__(self, initial: list[dict[str, Any]] | None = None) -> None:
+        self.docs: list[dict[str, Any]] = deepcopy(initial or [])
+
+    def find(self, flt: dict[str, Any], session: Any = None) -> _FakeCursor:
+        _ = session
+        matched = [deepcopy(d) for d in self.docs if _matches_filter(d, flt)]
+        return _FakeCursor(matched)
+
+    async def find_one(self, flt: dict[str, Any], session: Any = None) -> dict[str, Any] | None:
+        _ = session
+        for doc in self.docs:
+            if _matches_filter(doc, flt):
+                return deepcopy(doc)
+        return None
+
+    async def insert_one(self, doc: dict[str, Any], session: Any = None) -> _FakeInsertResult:
+        _ = session
+        copy_doc = deepcopy(doc)
+        oid = copy_doc.get("_id") or ObjectId()
+        copy_doc["_id"] = oid
+        self.docs.append(copy_doc)
+        return _FakeInsertResult(oid)
+
+    async def update_one(
+        self,
+        flt: dict[str, Any],
+        update: dict[str, Any],
+        upsert: bool = False,
+        session: Any = None,
+    ) -> _FakeUpdateResult:
+        _ = session
+        for doc in self.docs:
+            if _matches_filter(doc, flt):
+                _apply_update(doc, update)
+                return _FakeUpdateResult(1, 1)
+        if upsert and "$setOnInsert" in update:
+            self.docs.append(deepcopy(update["$setOnInsert"]))
+            return _FakeUpdateResult(0, 1)
+        return _FakeUpdateResult(0, 0)
+
+    async def aggregate(self, pipeline: list[dict[str, Any]]) -> _FakeCursor:
+        _ = pipeline
+        return _FakeCursor([])
+
+    async def find_one_and_update(
+        self,
+        flt: dict[str, Any],
+        update: dict[str, Any],
+        return_document: Any = None,
+        session: Any = None,
+    ) -> dict[str, Any] | None:
+        _ = (return_document, session)
+        for doc in self.docs:
+            if _matches_filter(doc, flt):
+                _apply_update(doc, update)
+                return deepcopy(doc)
+        return None
+
+
+class _FakeTxnContext:
+    def __init__(self, session: _FakeSession) -> None:
+        self._session = session
+
+    async def __aenter__(self) -> _FakeTxnContext:
+        self._session.txn_started += 1
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is None:
+            self._session.txn_committed += 1
+        else:
+            self._session.txn_aborted += 1
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.txn_started = 0
+        self.txn_committed = 0
+        self.txn_aborted = 0
+
+    async def __aenter__(self) -> _FakeSession:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+
+    async def start_transaction(self) -> _FakeTxnContext:
+        return _FakeTxnContext(self)
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.last_session: _FakeSession | None = None
+
+    def start_session(self) -> _FakeSession:
+        self.last_session = _FakeSession()
+        return self.last_session
+
+
+class _FakeDb:
+    def __init__(
+        self,
+        machines: list[dict[str, Any]] | None = None,
+        bookings: list[dict[str, Any]] | None = None,
+        holding_slots: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.client = _FakeClient()
+        self.machines = _FakeCollection(machines)
+        self.bookings = _FakeCollection(bookings)
+        self.holding_slots = _FakeCollection(holding_slots)
+        self.store_settings = _FakeCollection([prepare_mongo_doc(settings_service.default_store_settings_doc())])
+        self._collections: dict[str, _FakeCollection] = {
+            TELEMETRY_COLLECTION: _FakeCollection([]),
+        }
+
+    def __getitem__(self, name: str) -> _FakeCollection:
+        return self._collections[name]
+
+
+class _FakeRedis:
+    def __init__(self) -> None:
+        self.store: dict[str, str] = {}
+
+    async def set(
+        self,
+        key: str,
+        value: str,
+        *,
+        nx: bool = False,
+        ex: int | None = None,
+    ) -> bool:
+        _ = ex
+        if nx and key in self.store:
+            return False
+        self.store[key] = value
+        return True
+
+    async def delete(self, key: str) -> int:
+        return 1 if self.store.pop(key, None) is not None else 0
+
+
+def _sample_machine_doc(*, supported_temps: list[str] | None = None) -> dict[str, Any]:
+    return prepare_mongo_doc(
+        {
+            "_id": ObjectId(),
+            "code": "W-10A",
+            "label": "Washer #1 (10 kg)",
+            "machine_type": MachineType.WASHER.value,
+            "capacity_kg": 10,
+            "status": MachineStatus.AVAILABLE.value,
+            "supported_temps": supported_temps
+            or [WaterTemperature.COLD.value, WaterTemperature.WARM.value, WaterTemperature.HOT.value],
+            "pricing": {
+                "base_price_thb": Decimal("40.00"),
+                "warm_surcharge_thb": Decimal("10.00"),
+                "hot_surcharge_thb": Decimal("20.00"),
+            },
+            "energy_profile": {
+                "cold_kwh_per_cycle": Decimal("0.2200"),
+                "warm_kwh_per_cycle": Decimal("0.7500"),
+                "hot_kwh_per_cycle": Decimal("1.4000"),
+                "water_liters_per_cycle": Decimal("75.0000"),
+            },
+            "cycle_count": 42,
+            "maintenance_threshold_cycles": 200,
+            "current_booking_id": None,
+            "updated_at": utc_now(),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+def test_json_schema_validators_cover_core_collections() -> None:
+    assert set(COLLECTION_JSON_SCHEMAS.keys()) == {
+        "machines",
+        "bookings",
+        "holding_slots",
+        "store_settings",
+    }
+    assert COLLECTION_JSON_SCHEMAS["machines"]["properties"]["cycle_count"]["bsonType"] == "int"
+    assert (
+        COLLECTION_JSON_SCHEMAS["machines"]["properties"]["pricing"]["properties"]["base_price_thb"][
+            "bsonType"
+        ]
+        == "decimal"
+    )
+    assert COLLECTION_JSON_SCHEMAS["holding_slots"]["properties"]["slot_type"]["enum"] == [
+        "BASKET",
+        "LOCKER",
+    ]
+    assert COLLECTION_JSON_SCHEMAS["store_settings"]["properties"]["electricity_rate_mode"]["enum"] == [
+        "FLAT",
+        "TOU",
+    ]
+
+
+def test_locker_pin_hashing_and_constant_time_verification() -> None:
+    pin = generate_locker_pin()
+    assert len(pin) == 4 and pin.isdigit()
+
+    hashed_a = hash_locker_pin(pin)
+    hashed_b = hash_locker_pin(pin)
+    assert hashed_a != hashed_b  # distinct random salts
+    assert pin not in hashed_a
+    assert verify_locker_pin(pin, hashed_a) is True
+    assert verify_locker_pin("9999" if pin != "9999" else "0000", hashed_a) is False
+    assert verify_locker_pin("abcd", hashed_a) is False
+
+
+@pytest.mark.asyncio
+async def test_atomic_booking_redis_ttl_lock_contention_and_rollback() -> None:
+    machine = _sample_machine_doc(supported_temps=[WaterTemperature.WARM.value, WaterTemperature.HOT.value])
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+    redis_fake = _FakeRedis()
+
+    # Unsupported water_temp triggers clean rollback of both MongoDB status and Redis lock
+    with pytest.raises(HTTPException) as exc_temp:
+        await booking_service.create_booking(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            BookingCreate(
+                machine_id=machine_id,
+                customer_alias="Alice",
+                water_temp=WaterTemperature.COLD,
+            ),
+            hold_ttl_seconds=300,
+        )
+    assert exc_temp.value.status_code == 422
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+    assert booking_service.hold_lock_key(machine_id) not in redis_fake.store
+
+    # Valid booking acquires Redis lock and transitions machine to RESERVED
+    created = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(
+            machine_id=machine_id,
+            customer_alias="Alice",
+            water_temp=WaterTemperature.WARM,
+        ),
+        hold_ttl_seconds=300,
+    )
+    assert created.status == BookingStatus.RESERVED
+    assert created.pricing_snapshot.total_thb == Decimal("50.00")
+    assert booking_service.hold_lock_key(machine_id) in redis_fake.store
+    assert db.machines.docs[0]["status"] == MachineStatus.RESERVED.value
+
+    # Concurrent second customer is rejected immediately with 409 Conflict
+    with pytest.raises(HTTPException) as exc_conflict:
+        await booking_service.create_booking(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            BookingCreate(
+                machine_id=machine_id,
+                customer_alias="Bob",
+                water_temp=WaterTemperature.WARM,
+            ),
+            hold_ttl_seconds=300,
+        )
+    assert exc_conflict.value.status_code == 409
+
+    # Expiring stale hold releases machine back to AVAILABLE and deletes Redis key
+    db.bookings.docs[0]["hold_expires_at"] = utc_now() - timedelta(seconds=10)
+    sweep = await booking_service.expire_stale_holds(db, redis_fake)  # type: ignore[arg-type]
+    assert sweep.expired_count == 1
+    assert sweep.released_machine_ids == [machine_id]
+    assert db.bookings.docs[0]["status"] == BookingStatus.EXPIRED.value
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+    assert booking_service.hold_lock_key(machine_id) not in redis_fake.store
+
+
+@pytest.mark.asyncio
+async def test_cycle_count_atomic_inc_and_graceful_turnover_transactions() -> None:
+    machine = _sample_machine_doc()
+    machine_id = str(machine["_id"])
+    basket = holding_service.build_holding_slot_doc(
+        slot_code="H-01",
+        zone="Front Basket Rack",
+        slot_type=HoldingSlotType.BASKET,
+    )
+    basket["_id"] = ObjectId()
+    locker = holding_service.build_holding_slot_doc(
+        slot_code="L-01",
+        zone="Smart Locker Wall",
+        slot_type=HoldingSlotType.LOCKER,
+    )
+    locker["_id"] = ObjectId()
+
+    db = _FakeDb(machines=[machine], holding_slots=[basket, locker])
+    redis_fake = _FakeRedis()
+
+    # 1) Create booking -> CHECKED_IN -> RUNNING -> WASH_COMPLETED (increments cycle_count 42 -> 43)
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Mint", water_temp=WaterTemperature.HOT),
+    )
+    await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        booking.id,
+        BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN),
+    )
+    assert booking_service.hold_lock_key(machine_id) not in redis_fake.store
+
+    await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        booking.id,
+        BookingTransitionRequest(target_status=BookingStatus.RUNNING),
+    )
+    done = await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        booking.id,
+        BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED),
+    )
+    assert done.wash_completed_at is not None
+    assert db.machines.docs[0]["cycle_count"] == 43
+
+    # 2) Move to LOCKER via multi-document transaction -> frees machine + issues one-time 4-digit PIN
+    assign_res = await holding_service.assign_booking_to_holding_slot(
+        db,  # type: ignore[arg-type]
+        HoldingSlotAssignRequest(booking_id=booking.id, slot_code="L-01"),
+    )
+    assert db.client.last_session is not None
+    assert db.client.last_session.txn_committed == 1
+    assert assign_res.machine_released is True
+    assert assign_res.one_time_pin is not None and len(assign_res.one_time_pin) == 4
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+    assert db.bookings.docs[0]["status"] == BookingStatus.MOVED_TO_HOLDING.value
+    assert "pin_hash" not in json.loads(assign_res.slot.model_dump_json())
+
+    # Wrong PIN is rejected with 403
+    wrong_pin = "0000" if assign_res.one_time_pin != "0000" else "9999"
+    with pytest.raises(HTTPException) as exc_pin:
+        await holding_service.release_holding_slot(
+            db,  # type: ignore[arg-type]
+            "L-01",
+            HoldingSlotReleaseRequest(pin=wrong_pin),
+        )
+    assert exc_pin.value.status_code == 403
+    assert db.client.last_session.txn_aborted == 1
+
+    # Correct PIN unlocks locker and completes booking
+    release_res = await holding_service.release_holding_slot(
+        db,  # type: ignore[arg-type]
+        "L-01",
+        HoldingSlotReleaseRequest(pin=assign_res.one_time_pin),
+    )
+    assert release_res.slot.status == HoldingSlotStatus.EMPTY
+    assert release_res.slot.has_pin is False
+    assert release_res.completed_booking_id == booking.id
+    assert db.bookings.docs[0]["status"] == BookingStatus.COMPLETED.value
+    assert db.bookings.docs[0]["picked_up_at"] is not None
+
+    # 3) Second cycle moved to default BASKET (no PIN required) + released directly
+    booking2 = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Beam", water_temp=WaterTemperature.COLD),
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking2.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking2.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking2.id, BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED)  # type: ignore[arg-type]
+    )
+    assert db.machines.docs[0]["cycle_count"] == 44
+
+    basket_assign = await holding_service.assign_booking_to_holding_slot(
+        db,  # type: ignore[arg-type]
+        HoldingSlotAssignRequest(booking_id=booking2.id, slot_code="H-01"),
+    )
+    assert basket_assign.one_time_pin is None
+    assert "pin_hash" not in db.holding_slots.docs[0]
+
+    basket_release = await holding_service.release_holding_slot(
+        db,  # type: ignore[arg-type]
+        "H-01",
+        HoldingSlotReleaseRequest(),
+    )
+    assert basket_release.slot.status == HoldingSlotStatus.EMPTY
+    assert basket_release.completed_booking_id == booking2.id
