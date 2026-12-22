@@ -6,12 +6,12 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "SpinFlow — Smart Laundromat Booking & NoSQL Analytics",
   description:
-    "Initial scaffold for smart laundromat queue booking, virtual holding locker, IoT telemetry simulator, and MongoDB analytics.",
+    "Smart laundromat queue booking, Graceful Turnover holding slots, Virtual IoT simulator, and MongoDB NoSQL analytics.",
   manifest: "/manifest.json",
 };
 
 export const viewport: Viewport = {
-  themeColor: "#0284c7",
+  themeColor: "#09090f",
   width: "device-width",
   initialScale: 1,
 };
@@ -22,8 +22,8 @@ interface RootLayoutProps {
 
 export default function RootLayout({ children }: RootLayoutProps) {
   return (
-    <html lang="th">
-      <body className="min-h-screen bg-slate-50 text-slate-900 antialiased">
+    <html lang="th" className="dark">
+      <body className="sf-aurora-bg min-h-screen text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
         {children}
       </body>
     </html>

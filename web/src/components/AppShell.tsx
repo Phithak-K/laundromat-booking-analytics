@@ -33,15 +33,15 @@ export function AppShell({
 
   return (
     <div className="min-h-screen flex flex-col">
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur">
+      <header className="sticky top-0 z-30 border-b border-white/10 bg-[#09090f]/92 backdrop-blur-sm">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <Link href="/" className="flex items-center gap-2 font-semibold text-slate-900">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-sky-600 text-sm font-bold text-white">
+          <Link href="/" className="group flex items-center gap-2.5 font-semibold text-slate-100">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-400/30 bg-gradient-to-br from-indigo-500/30 via-cyan-500/25 to-violet-500/30 text-xs font-bold tracking-tight text-cyan-200 shadow-[0_0_20px_-4px_rgba(34,211,238,0.45)] transition group-hover:border-cyan-300/50">
               SF
             </span>
-            <span className="tracking-tight">SpinFlow</span>
-            <span className="hidden rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 sm:inline">
-              NoSQL Scaffold
+            <span className="tracking-tight text-white">SpinFlow</span>
+            <span className="hidden rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-slate-400 sm:inline">
+              NoSQL Live
             </span>
           </Link>
 
@@ -52,10 +52,10 @@ export function AppShell({
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                  className={`rounded-lg px-3 py-1.5 text-xs sm:text-sm font-medium transition-all ${
                     active
-                      ? "bg-sky-600 text-white"
-                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                      ? "border border-cyan-400/35 bg-cyan-500/15 text-cyan-200 shadow-[0_0_18px_-6px_rgba(34,211,238,0.55)]"
+                      : "border border-transparent text-slate-400 hover:border-white/10 hover:bg-white/[0.05] hover:text-slate-100"
                   }`}
                 >
                   {item.label}
@@ -66,10 +66,12 @@ export function AppShell({
         </div>
       </header>
 
-      <main className={`mx-auto w-full flex-1 px-4 py-6 ${maxWidthClass}`}>
-        <div className="mb-6">
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">{title}</h1>
-          {subtitle ? <p className="mt-1 text-sm text-slate-600">{subtitle}</p> : null}
+      <main className={`mx-auto w-full flex-1 px-4 py-7 ${maxWidthClass}`}>
+        <div className="mb-7">
+          <h1 className="bg-gradient-to-r from-white via-slate-100 to-slate-400 bg-clip-text text-2xl font-bold tracking-tight text-transparent sm:text-3xl">
+            {title}
+          </h1>
+          {subtitle ? <p className="mt-1.5 text-sm text-slate-400">{subtitle}</p> : null}
         </div>
         {children}
       </main>

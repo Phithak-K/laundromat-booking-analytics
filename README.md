@@ -1,8 +1,8 @@
 # laundromat-booking-analytics (SpinFlow)
 
-ระบบเว็บจัดการร้านสะดวกซักอัจฉริยะ (Smart Laundromat) ที่รวม **การจองคิวออนไลน์**, **ตะกร้าพักผ้าเสมือน (Virtual Holding Locker)**, **ตัวจำลองเครื่องซัก IoT (Telemetry Simulator)** และ **ระบบวิเคราะห์ข้อมูลด้วย NoSQL** — พัฒนาบนโครงสร้างตั้งต้น (**Initial Scaffold**) ด้วย **MongoDB 8 (Single-Node Replica Set + Time-Series)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)** และ **Next.js (App Router + Strict TypeScript + Tailwind CSS)**
+ระบบเว็บจัดการร้านสะดวกซักอัจฉริยะ (Smart Laundromat) ที่รวม **การจองคิวล็อกเวลา 5 นาที**, **ระบบคืนเครื่องแบบ Graceful Turnover (`BASKET` / `LOCKER`)**, **ตัวจำลองเครื่องซัก IoT (Auto-Cycle Telemetry Simulator)** และ **แดชบอร์ดวิเคราะห์ต้นทุนและพยากรณ์เชิงสถิติด้วย NoSQL** — พัฒนาด้วย **MongoDB 8 (Single-Node Replica Set + Time-Series + `$jsonSchema`)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)** และ **Next.js (App Router + Strict TypeScript + Tailwind CSS)**
 
-> **ขอบเขตของโครงสร้างตั้งต้น (Initial Scaffold):** รอบนี้วางสถาปัตยกรรมครบตั้งแต่ต้นจนจบที่รันใช้งานได้จริงด้วย Docker Compose โดยเน้น Strict Typing, ความแม่นยำด้านการเงินด้วย `Decimal128`, การแยกพอร์ตและ Volume อย่างอิสระ, การเชื่อมต่อ Frontend–Backend ผ่าน Typed API Client (ไม่มีข้อมูลจำลอง hardcode ฝั่งหน้าเว็บ) และวางจุด `TODO` ชัดเจนสำหรับต่อยอดลอจิกธุรกิจและ MongoDB Aggregation Pipelines ขั้นสูง
+> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 22 unit/workflow tests ผ่านครบ)
 
 ---
 
@@ -22,13 +22,13 @@ flowchart LR
 
     subgraph API["api (FastAPI + PyMongo Async :8001 -> 8000)"]
         Routes["REST Routers (/api/*)"]
-        Services["Domain Services (Pricing, Booking, Holding, Analytics)"]
+        Services["Domain Services (Settings, Pricing, Booking, Holding, Simulator, Analytics)"]
         WSHub["WebSocket Hub (/ws/live)"]
     end
 
     subgraph NoSQL["ชั้นฐานข้อมูล NoSQL"]
-        Mongo["MongoDB 8 Replica Set rs0 (:27018 -> 27017)\nDocuments + Time-Series + Change Streams"]
-        Redis["Redis 7 (:6380 -> 6379)\nTTL Reservation Locks & Countdowns"]
+        Mongo["MongoDB 8 Replica Set rs0 (:27018 -> 27017)\nDocuments + $jsonSchema + Time-Series + Change Streams"]
+        Redis["Redis 7 (:6380 -> 6379)\nTTL Reservation Locks (SET NX EX)"]
     end
 
     Book --> TypedAPI
@@ -37,10 +37,11 @@ flowchart LR
     TypedAPI -->|HTTP JSON| Routes
     Book -.->|WebSocket| WSHub
     Owner -.->|WebSocket| WSHub
+    Sim -.->|WebSocket| WSHub
     Routes --> Services
     Services -->|AsyncMongoClient + Decimal128| Mongo
     Services -->|redis.asyncio| Redis
-    Mongo -.->|Change Streams TODO| WSHub
+    Mongo -->|Change Streams: machines, bookings, holding_slots| WSHub
 ```
 
 ---
@@ -50,6 +51,7 @@ flowchart LR
 ```mermaid
 erDiagram
     MACHINES ||--o{ BOOKINGS : "reserved_by (machine_id)"
+    MACHINES ||--o{ MACHINE_CYCLE_LOGS : "records_cycles (machine_id)"
     MACHINES ||--o{ MACHINE_TELEMETRY : "emits (meta.machine_id)"
     HOLDING_SLOTS |o--o| BOOKINGS : "holds (current_booking_id)"
 
@@ -114,6 +116,27 @@ erDiagram
         datetime updated_at
     }
 
+    MACHINE_CYCLE_LOGS {
+        ObjectId _id PK
+        ObjectId machine_id FK
+        string machine_code
+        string machine_type "WASHER | DRYER"
+        int cycle_number "Monotonic per-machine counter"
+        string source "BOOKING | SIMULATOR | SYNTHETIC_HISTORY"
+        string timing_mode "DEMO | REALTIME"
+        string water_temp "COLD | WARM | HOT"
+        string weather_condition "SUNNY | CLOUDY | RAINY"
+        bool is_weekend
+        datetime started_at
+        datetime completed_at
+        int planned_duration_minutes
+        int actual_duration_seconds
+        Decimal128 energy_kwh
+        Decimal128 total_utility_cost_thb
+        Decimal128 revenue_thb
+        Decimal128 gross_margin_thb
+    }
+
     MACHINE_TELEMETRY {
         datetime timestamp "timeField (30d TTL)"
         object meta "metaField: machine_id, machine_code, machine_type"
@@ -139,7 +162,7 @@ erDiagram
 | **Frontend (`web`)**    | `laundromat-web`   |      `3001`       |      `3000`       | Next.js แบบ standalone รันด้วย non-root user                      |
 | **Backend (`api`)**     | `laundromat-api`   |      `8001`       |      `8000`       | FastAPI + Uvicorn รันด้วย non-root user (Swagger ที่ `/docs`)     |
 | **MongoDB 8 (`mongo`)** | `laundromat-mongo` |      `27018`      |      `27017`      | Single-node Replica Set `rs0` (ตั้งค่าอัตโนมัติผ่าน `mongo-init`) |
-| **Redis 7 (`redis`)**   | `laundromat-redis` |      `6380`       |      `6379`       | เปิด AOF persistence สำหรับ TTL hold lock และตัวนับถอยหลัง        |
+| **Redis 7 (`redis`)**   | `laundromat-redis` |      `6380`       |      `6379`       | เปิด AOF persistence สำหรับ TTL hold lock (`hold:machine:*`)      |
 
 ### ที่อยู่การเชื่อมต่อ MongoDB (Connection URIs)
 
@@ -160,7 +183,7 @@ erDiagram
    docker compose up --build
    ```
 
-   > หมายเหตุ: ระบบจะตั้งค่า Replica Set `rs0`, สร้าง Time-Series collection (`machine_telemetry`) + Indexes และเติมข้อมูลเริ่มต้น (เครื่องซัก/อบ 4 เครื่อง, ช่องตะกร้า `H-01`–`H-03` โหมด `BASKET`, ตู้ล็อกเกอร์ `L-01`–`L-02` โหมด `LOCKER` และตั๋วจองตัวอย่าง 1 รายการ) ให้อัตโนมัติ
+   > หมายเหตุ: ระบบจะตั้งค่า Replica Set `rs0`, สร้าง Time-Series collection (`machine_telemetry`), เปิด `$jsonSchema` validators ทั้ง 5 คอลเลกชัน (`machines`, `bookings`, `holding_slots`, `store_settings`, `machine_cycle_logs`) + Indexes และเติมข้อมูลเริ่มต้น (`store_settings` โหมด `FLAT`, เครื่องซัก 4 ตู้ `W-10A`/`W-10B`/`W-14A`/`W-18A` + เครื่องอบ 2 ตู้ `D-14A`/`D-18A`, ช่องตะกร้า `H-01`–`H-03` โหมด `BASKET`, ตู้ล็อกเกอร์ `L-01`–`L-02` โหมด `LOCKER` และตั๋วจองตัวอย่าง 1 รายการ) ให้อัตโนมัติ นอกจากนี้สามารถเลือกสร้างข้อมูลพยากรณ์ย้อนหลัง **30 / 60 / 90 วัน** บนหน้า `/owner` (`POST /api/analytics/seed-history`) เพื่อดูกราฟ บันทึกรอบใช้งานเครื่อง และพยากรณ์ได้ทันที
 
 3. เปิดใช้งานผ่านเบราว์เซอร์:
    - **หน้าแรก (สลับบทบาท & เช็กสถานะระบบ):** http://localhost:3001
@@ -210,6 +233,7 @@ npm run dev
 - **ความแม่นยำทางการเงินและพลังงาน:** ค่าบริการ ส่วนต่างอุณหภูมิน้ำ และต้นทุนไฟ/น้ำทั้งหมดใช้ `decimal.Decimal` (Python) คู่กับ `bson.decimal128.Decimal128` (MongoDB) และปฏิเสธ binary `float` ตั้งแต่ชั้น Schema Validation (ส่งออกผ่าน JSON เป็น fixed-precision string เช่น `"45.00"`)
 - **Strict TypeScript (0 `any`):** เปิด `strict: true` ใน `tsconfig.json` และบังคับกฎ `@typescript-eslint/no-explicit-any: "error"` ทั่วทั้ง `web/src`
 - **ไม่มีข้อมูลจำลอง Hardcode ฝั่งหน้าเว็บ:** ทุกหน้าจอเรียกข้อมูลจริงจาก FastAPI ผ่าน Typed API Client (`web/src/lib/api.ts`) โดยแยก `NEXT_PUBLIC_API_URL` (ฝั่งเบราว์เซอร์) และ `INTERNAL_API_URL` (ฝั่ง SSR ในเครือข่าย Docker)
+- **Lightweight UI & SVG Motion (Low GPU/CPU Footprint):** ธีม Dark Minimal + Subtle Glassmorphism พร้อมผังแยกโซนตู้หน้าร้าน (`ShopFloorBay` แยกโซนเครื่องซัก 4 ตู้ / เครื่องอบ 2 ตู้) และแอนิเมชันถังซัก/อบ (`WashingMachineVisual`) พัฒนาด้วย **Tailwind CSS, CSS `@keyframes` และ Inline SVG เท่านั้น** (ไม่ใช้ WebGL/Three.js, ไม่ใช้ `background-attachment: fixed` หรือ per-card `backdrop-filter` ที่กิน GPU และรองรับ `prefers-reduced-motion: reduce`)
 - **ความปลอดภัยระดับ Container:** ทั้ง `api/Dockerfile` และ `web/Dockerfile` รันโปรเซสด้วย non-root user
 
 ---
@@ -226,16 +250,20 @@ npm run dev
   - ฝั่ง `/owner` เน้นวิเคราะห์ตัวชี้วัดเชิงปฏิบัติการ เช่น **จำนวนครั้งที่ต้องย้ายเข้า Holding** และ **เวลารอรับผ้าเฉลี่ย** เพื่อวางแผนเพิ่มจำนวนตะกร้าหรือเครื่องซักในร้านได้จริง
 - **Partial Index บน `bookings` ใช้ `$in` เท่านั้น และไม่ตั้ง `unique=True`:**
   - MongoDB `partialFilterExpression` ไม่รองรับ `$ne` หรือ `$nin` ดังนั้น `idx_bookings_active_machine_partial` จึงกำหนดสถานะด้วย `status: { $in: [...] }` และตั้ง `unique=False` เพื่อให้ในเฟส 2 สามารถเก็บคิวล่วงหน้าหลายรายการบน `machine_id` เดียวกันที่ช่วงเวลาไม่ทับซ้อนได้
-- **ขอบเขตของ MongoDB Change Streams vs Time-Series Collection:**
+- **ขอบเขตของ MongoDB Change Streams vs Time-Series Collection & Concurrent Multi-Machine Simulator:**
   - MongoDB ไม่รองรับการเปิด Change Streams โดยตรงบน Time-Series Collection (`machine_telemetry`) ดังนั้น [ws_manager.py](api/app/services/ws_manager.py) จึงออกแบบให้ Change Streams ติดตามเฉพาะคอลเลกชันเอกสารปกติคือ **`machines`**, **`bookings`** และ **`holding_slots`** ส่วนข้อมูลเซนเซอร์ใน `machine_telemetry` จะถูกบันทึกและยิงเข้า WebSocket Hub โดยตรงจาก [simulator_service.py](api/app/services/simulator_service.py)
+  - ฝั่งตัวจำลองรองรับการรันหลายเครื่องพร้อมกันแบบ Non-blocking ผ่าน `SimulatorCycleManager` (`asyncio.Task` แยกต่อเครื่อง พร้อม endpoints `POST /api/simulator/cycles/start`, `GET /api/simulator/cycles/active`, `POST /api/simulator/cycles/stop`) โดยมีทั้ง **โหมดเดโม่เร็ว (`DEMO` ~10 วินาที)** และ **โหมดเวลาจริง (`REALTIME` 1–120 นาที)** ที่ซิงก์ `started_at`, `estimated_finish_at` และตัวนับถอยหลังสดตรงกับนาฬิกาเวลาจริง (`Asia/Bangkok`, UTC+7) พร้อม **ช่องหยอดเหรียญจริง (`+฿5/+฿10/+฿20/+฿50/+฿100` / QR PromptPay)** ที่ตรวจยอดครบและคำนวณเงินทอนด้วย `Decimal128` ฝั่ง Backend และปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`) ที่ยิงเซนเซอร์ `DOOR_OPENED` และคืนสถานะ `AVAILABLE` ทันที
+- **Immutable Cycle Ledger (`machine_cycle_logs`) & สถิติรอบใช้งานเครื่อง (`GET /api/analytics/machine-usage`):**
+  - ทุกครั้งที่เครื่องทำงานจบรอบ (ทั้งจากคิวจองลูกค้า `BOOKING`, การรันในตัวจำลอง `SIMULATOR` และข้อมูลประวัติ `SYNTHETIC_HISTORY`) ระบบจะเพิ่ม `machines.cycle_count` แบบอะตอมมิก (`$inc`) พร้อมบันทึกประวัติลง `machine_cycle_logs` ครบทุกมิติ (`cycle_number`, `timing_mode`, `water_temp`, `weather_condition`, เวลาเริ่ม–จบจริง และ `Decimal128` รายได้/ต้นทุน) เพื่อให้เจ้าของร้านตรวจสอบได้ว่าเครื่องแต่ละตู้ใช้งานไปแล้วกี่รอบและนำไปคำนวณพยากรณ์ต่อได้ตรง ๆ
 - **2-Tier Utility Cost (`store_settings` รองรับ `FLAT` & `TOU`) และ Gross Margin:**
   - เก็บอัตราค่าไฟ/ค่าน้ำใน `store_settings` (`_id: "default"`) รองรับทั้ง **FLAT** และ **TOU** (On-Peak จ.–ศ. 09:00–21:59 / Off-Peak กลางคืนและ ส.–อา. ตามเวลาไทย UTC+7) พร้อมค่าน้ำประปาต่อ ลบ.ม. (`1 m³ = 1,000 L`)
   - **Tier 1 (`pricing_snapshot` ตอนจอง):** ประเมินค่าไฟตามอุณหภูมิน้ำ (`COLD`/`WARM`/`HOT`) + ค่าน้ำจากความจุเครื่อง
   - **Tier 2 (`actual_cost` ตอนจบ `WASH_COMPLETED`):** รวมพลังงานจริงจาก `machine_telemetry` ($\Delta E_{\text{kWh}} = \frac{W}{1000} \times \frac{\Delta t}{3600}$) บวกค่าน้ำประเมิน เพื่อคำนวณ **Gross Margin ต่อรอบ** (หากไม่มี telemetry ยิงเข้ามาในรอบนั้น จะ fallback เป็นค่าประเมินโดยอัตโนมัติ)
-- **Baseline Statistical Forecast (`GET /api/analytics/forecast`):**
-  - ใช้ MongoDB Aggregation (`$facet`, `$dateToString`, `$dateToParts`) ร่วมกับ **NumPy** คำนวณ **Weighted Moving Average ± 1 SD** 7 วันข้างหน้า, ช่วงเวลาพีค `(day_of_week, hour)` และคาดการณ์จำนวนวันที่เหลือก่อนถึงรอบบำรุงรักษาจาก `cycle_count`
+- **Baseline Statistical Forecast (`GET /api/analytics/forecast`) & `$facet` Summary (`GET /api/analytics/summary`):**
+  - ใช้ MongoDB **`$facet`** ใน `/api/analytics/summary` สรุป KPI รายได้ ต้นทุนน้ำ-ไฟจริง และ Graceful Turnover ภายในคิวรีเดียว
+  - ใช้ MongoDB Aggregation (`$dateToString`, `$dayOfWeek`, `$hour`, `$group`) บน `machine_cycle_logs` (ย้อนหลังสูงสุด 90 วัน) ร่วมกับ **NumPy** ใน `/api/analytics/forecast` คำนวณ **Weighted Moving Average + Day-of-Week Seasonality ± 1 SD** 7 วันข้างหน้า, ช่วงเวลาพีค `(day_of_week, hour)`, **ผลกระทบสภาพอากาศ (`SUNNY`/`CLOUDY`/`RAINY`) ต่อยอดเครื่องอบผ้า** และคาดการณ์จำนวนวันที่เหลือก่อนถึงรอบบำรุงรักษาจาก `cycle_count`
 - **Database-Level `$jsonSchema` Validation & Atomic `cycle_count`:**
-  - คอลเลกชันหลัก (`machines`, `bookings`, `holding_slots`) ถูกกำหนด `$jsonSchema` validator ระดับ MongoDB ใน [db.py](api/app/db.py) (`validationLevel: "moderate"`, `validationAction: "error"`) ควบคู่กับ Pydantic v2 และนับจำนวนรอบซักสะสมด้วย `$inc: { cycle_count: 1 }` บน `machines` เมื่อรอบซักจบ (`WASH_COMPLETED`) เพื่อช่วยเจ้าของร้านวางแผนซ่อมบำรุง
+  - คอลเลกชันเอกสารหลักครบทั้ง 5 ตัว (`machines`, `bookings`, `holding_slots`, `store_settings`, `machine_cycle_logs`) ถูกกำหนด `$jsonSchema` validator ระดับ MongoDB ใน [db.py](api/app/db.py) (`validationLevel: "moderate"`, `validationAction: "error"`) ควบคู่กับ Pydantic v2 และนับจำนวนรอบซักสะสมด้วย `$inc: { cycle_count: 1 }` บน `machines` เมื่อรอบซักจบ (`WASH_COMPLETED`) เพื่อช่วยเจ้าของร้านวางแผนซ่อมบำรุง
 - **Idempotent Replica Set Bootstrap:**
   - `mongo-init` ตรวจ `rs.status()` ก่อนเรียก `rs.initiate(...)` เพื่อไม่ให้พังเมื่อรีสตาร์ท และฝั่ง `api` ([db.py](api/app/db.py)) มีกลไก retry รอจน `hello().isWritablePrimary` เป็น `true` ก่อนสร้าง Time-Series collection และ Indexes
 
@@ -257,4 +285,4 @@ npm run dev
 5. **ความคุ้มค่าทางธุรกิจและขอบเขตต้นทุน/การพยากรณ์ (Cost, Margin & Forecast Scope):**
    - การออกแบบเน้นสมดุลระหว่างความถูกต้องของข้อมูลกับความง่ายในการใช้งาน (เช่น เลือกใช้ **Graceful Turnover** แทนการปรับเงินรายนาที และคงขั้นตอนจองให้น้อยที่สุดเพื่อไม่ให้ลูกค้าหนีไปใช้ร้านคู่แข่ง)
    - ตัวเลข **Gross Margin** คำนวณจาก `รายได้ − ค่าไฟ (Telemetry/ประเมิน) − ค่าน้ำประเมิน` เท่านั้น **ยังไม่รวมต้นทุนคงที่รายเดือน** เช่น ค่าเช่าพื้นที่ ค่าอินเทอร์เน็ต ค่าเสื่อมราคาเครื่อง และค่าแก๊สกรณีเครื่องอบใช้ระบบแก๊ส
-   - ฟีเจอร์พยากรณ์บน `/owner` เป็น **Baseline Statistical Forecast (Weighted Moving Average / Linear Trend)** ไม่ใช่โมเดล AI ขั้นสูง ในระยะเดโม่ข้อมูลย้อนหลัง 21 วันเป็นข้อมูลจำลอง จึงสะท้อนเฉพาะ pattern ที่ seed ไว้ และยังไม่ครอบคลุมปัจจัยภายนอกอย่างฝนตก วันหยุดยาว หรือช่วงสอบ (ควรเก็บข้อมูลร้านจริงอย่างน้อย 2–3 เดือนขึ้นไปก่อนใช้ตัดสินใจลงทุน)
+   - ฟีเจอร์พยากรณ์บน `/owner` เป็น **Baseline Statistical Forecast (Weighted Moving Average + Day-of-Week Seasonality ± 1 SD)** ไม่ใช่โมเดล AI ขั้นสูง ในระยะเดโม่รองรับการสร้างชุดข้อมูลจำลองย้อนหลังได้ **30 / 60 / 90 วัน** พร้อมจำลองรูปแบบสภาพอากาศ (`SUNNY` / `CLOUDY` / `RAINY`) และบันทึกใน `machine_cycle_logs` เพื่อสาธิตการทำงานเต็มรูปแบบ แต่การตัดสินใจลงทุนในร้านจริงควรแทนที่ด้วยข้อมูลการใช้งานจริงต่อเนื่องอย่างน้อย 2–3 เดือนขึ้นไป

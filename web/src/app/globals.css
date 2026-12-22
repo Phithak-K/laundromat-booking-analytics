@@ -1,12 +1,191 @@
 @import "tailwindcss";
 
 :root {
-  color-scheme: light;
+  color-scheme: dark;
+  --sf-bg: #09090f;
+  --sf-border: rgba(255, 255, 255, 0.09);
+  --sf-border-hover: rgba(255, 255, 255, 0.2);
 }
 
+html,
 body {
+  background-color: var(--sf-bg);
+  color: #f1f5f9;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
     Roboto, "Noto Sans Thai", "Helvetica Neue", Arial, sans-serif;
-  background-color: #f8fafc;
-  color: #0f172a;
+}
+
+/* Lightweight static CSS Aurora (no background-attachment: fixed so scrolling stays 60fps) */
+.sf-aurora-bg {
+  background-color: var(--sf-bg);
+  background-image:
+    radial-gradient(ellipse 70% 420px at 15% 0%, rgba(99, 102, 241, 0.15), transparent 65%),
+    radial-gradient(ellipse 58% 380px at 86% 2%, rgba(6, 182, 212, 0.12), transparent 62%),
+    radial-gradient(ellipse 55% 420px at 50% 100%, rgba(139, 92, 246, 0.10), transparent 65%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.022) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+  background-repeat: no-repeat, no-repeat, no-repeat, repeat, repeat;
+}
+
+/* Crisp dark glass-look surface WITHOUT expensive per-card backdrop-filter GPU passes */
+.sf-glass {
+  background: linear-gradient(180deg, rgba(20, 24, 39, 0.78), rgba(12, 15, 26, 0.86));
+  border: 1px solid var(--sf-border);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+}
+
+.sf-glass-elevated {
+  background: linear-gradient(180deg, rgba(24, 30, 48, 0.86), rgba(13, 17, 30, 0.92));
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.08),
+    0 12px 28px -18px rgba(0, 0, 0, 0.75);
+}
+
+.sf-glass-interactive {
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    transform 160ms ease;
+}
+
+.sf-glass-interactive:hover {
+  border-color: var(--sf-border-hover);
+  background: linear-gradient(180deg, rgba(28, 34, 54, 0.86), rgba(16, 20, 34, 0.92));
+}
+
+.sf-input {
+  background-color: rgba(9, 13, 24, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.sf-input::placeholder {
+  color: #64748b;
+}
+
+.sf-input:focus {
+  outline: none;
+  border-color: rgba(34, 211, 238, 0.65);
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+}
+
+.sf-input option {
+  background-color: #0f172a;
+  color: #f8fafc;
+}
+
+/* ---------------------------------------------------------------------------
+ * Lightweight CSS-only Motion Keyframes (GPU-composited transform/opacity only)
+ * --------------------------------------------------------------------------- */
+
+@keyframes sf-drum-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sf-spin-shake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  25% {
+    transform: translate3d(-1.2px, 0.8px, 0);
+  }
+  50% {
+    transform: translate3d(1.2px, -0.7px, 0);
+  }
+  75% {
+    transform: translate3d(-1px, -0.9px, 0);
+  }
+}
+
+@keyframes sf-wave-slosh {
+  0%,
+  100% {
+    transform: translate3d(-7px, 0, 0);
+  }
+  50% {
+    transform: translate3d(7px, -2px, 0);
+  }
+}
+
+@keyframes sf-heat-swirl {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes sf-led-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes sf-steam-rise {
+  0% {
+    transform: translate3d(0, 4px, 0);
+    opacity: 0;
+  }
+  45% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(0, -10px, 0);
+    opacity: 0;
+  }
+}
+
+.sf-drum-rotating {
+  animation-name: sf-drum-spin;
+  animation-duration: var(--sf-spin-duration, 1.8s);
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.sf-machine-shaking {
+  animation: sf-spin-shake 0.14s linear infinite;
+}
+
+.sf-wave-sloshing {
+  animation: sf-wave-slosh 2.8s ease-in-out infinite;
+}
+
+.sf-heat-swirling {
+  animation: sf-heat-swirl 2.4s linear infinite;
+}
+
+.sf-led-blinking {
+  animation: sf-led-pulse 1.8s ease-in-out infinite;
+}
+
+.sf-steam-rising {
+  animation: sf-steam-rise 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-drum-rotating,
+  .sf-machine-shaking,
+  .sf-wave-sloshing,
+  .sf-heat-swirling,
+  .sf-led-blinking,
+  .sf-steam-rising {
+    animation: none !important;
+    transition: none !important;
+  }
 }

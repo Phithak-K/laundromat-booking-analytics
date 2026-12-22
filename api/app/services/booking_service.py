@@ -12,6 +12,7 @@ Key NoSQL mechanisms:
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
 import logging
 import secrets
 from typing import Any
@@ -27,18 +28,24 @@ from app.schemas import (
     BookingOut,
     BookingStatus,
     BookingTransitionRequest,
+    CycleSource,
+    CycleTimingMode,
     ExpireHoldsResponse,
     HoldingSlotAssignRequest,
     MachineEnergyProfile,
     MachinePricing,
     MachineStatus,
+    PaymentMethod,
+    WaterTemperature,
+    WeatherCondition,
 )
-from app.services import holding_service, settings_service
+from app.services import cycle_log_service, holding_service, settings_service
 from app.services.pricing_service import (
     calculate_initial_pricing_snapshot,
     reconcile_actual_cost,
 )
 from app.utils.serializers import (
+    decimal128_to_decimal,
     object_id_to_str,
     prepare_mongo_doc,
     serialize_mongo_doc,
@@ -287,6 +294,13 @@ async def transition_booking_status(
     redis_client: aioredis.Redis | None,
     booking_id: str,
     payload: BookingTransitionRequest,
+    *,
+    timing_mode: CycleTimingMode = CycleTimingMode.REALTIME,
+    weather_condition: WeatherCondition = WeatherCondition.SUNNY,
+    planned_duration_minutes: int = 30,
+    payment_method: PaymentMethod | None = None,
+    amount_inserted_thb: Any | None = None,
+    change_returned_thb: Any | None = None,
 ) -> BookingOut:
     """Validate and apply a booking finite-state transition with atomic counters & hold cleanup."""
     booking_oid = str_to_object_id(booking_id)
@@ -329,23 +343,37 @@ async def transition_booking_status(
         "status": payload.target_status.value,
         "updated_at": now,
     }
+    reconciled_actual_cost = None
     if payload.target_status == BookingStatus.CHECKED_IN:
         updates["hold_expires_at"] = None
     elif payload.target_status == BookingStatus.RUNNING:
         updates["started_at"] = now
+        resolved_pm = payment_method or payload.payment_method
+        resolved_inserted = (
+            amount_inserted_thb if amount_inserted_thb is not None else payload.amount_inserted_thb
+        )
+        resolved_change = (
+            change_returned_thb if change_returned_thb is not None else payload.change_returned_thb
+        )
+        if resolved_pm is not None:
+            updates["payment_method"] = resolved_pm.value
+        if resolved_inserted is not None:
+            updates["amount_inserted_thb"] = resolved_inserted
+        if resolved_change is not None:
+            updates["change_returned_thb"] = resolved_change
     elif payload.target_status == BookingStatus.WASH_COMPLETED:
         updates["wash_completed_at"] = now
         machine_doc = await db.machines.find_one({"_id": booking_doc["machine_id"]})
         if machine_doc is not None:
             store_settings = await settings_service.get_store_settings(db)
-            actual_cost = await reconcile_actual_cost(
+            reconciled_actual_cost = await reconcile_actual_cost(
                 db,
                 booking_doc,
                 machine_doc,
                 store_settings,
                 finished_at=now,
             )
-            updates["actual_cost"] = actual_cost.model_dump()
+            updates["actual_cost"] = reconciled_actual_cost.model_dump()
     elif payload.target_status == BookingStatus.COMPLETED:
         updates["picked_up_at"] = now
 
@@ -369,13 +397,63 @@ async def transition_booking_status(
             {"$set": {"status": MachineStatus.RUNNING.value, "updated_at": now}},
         )
     elif payload.target_status == BookingStatus.WASH_COMPLETED:
-        await db.machines.update_one(
+        updated_machine = await db.machines.find_one_and_update(
             {"_id": machine_oid},
             {
                 "$set": {"status": MachineStatus.WASH_COMPLETED.value, "updated_at": now},
                 "$inc": {"cycle_count": 1},
             },
+            return_document=ReturnDocument.AFTER,
         )
+        if updated_machine is not None and reconciled_actual_cost is not None:
+            started_at_dt = booking_doc.get("started_at") or booking_doc.get("created_at") or now
+            revenue_thb = decimal128_to_decimal(booking_doc["pricing_snapshot"]["total_thb"])
+            pm_raw = (
+                payment_method.value
+                if payment_method is not None
+                else payload.payment_method.value
+                if payload.payment_method is not None
+                else booking_doc.get("payment_method", PaymentMethod.COIN.value)
+            )
+            inserted_raw = (
+                amount_inserted_thb
+                if amount_inserted_thb is not None
+                else payload.amount_inserted_thb
+                if payload.amount_inserted_thb is not None
+                else booking_doc.get("amount_inserted_thb")
+            )
+            change_raw = (
+                change_returned_thb
+                if change_returned_thb is not None
+                else payload.change_returned_thb
+                if payload.change_returned_thb is not None
+                else booking_doc.get("change_returned_thb")
+            )
+            await cycle_log_service.record_machine_cycle_log(
+                db,
+                machine_doc=updated_machine,
+                cycle_number=int(updated_machine.get("cycle_count", 1)),
+                source=CycleSource.BOOKING,
+                timing_mode=timing_mode,
+                water_temp=WaterTemperature(booking_doc["water_temp"]),
+                weather_condition=weather_condition,
+                started_at=started_at_dt,
+                completed_at=now,
+                planned_duration_minutes=planned_duration_minutes,
+                energy_kwh=reconciled_actual_cost.actual_kwh,
+                electricity_cost_thb=reconciled_actual_cost.actual_electricity_cost_thb,
+                water_cost_thb=reconciled_actual_cost.water_cost_thb,
+                revenue_thb=revenue_thb,
+                tariff_applied=reconciled_actual_cost.tariff_applied,
+                payment_method=PaymentMethod(pm_raw),
+                amount_inserted_thb=(
+                    decimal128_to_decimal(inserted_raw) if inserted_raw is not None else revenue_thb
+                ),
+                change_returned_thb=(
+                    decimal128_to_decimal(change_raw) if change_raw is not None else Decimal("0.00")
+                ),
+                booking_id=booking_oid,
+            )
     elif payload.target_status in {
         BookingStatus.COMPLETED,
         BookingStatus.CANCELLED,

@@ -1,4 +1,4 @@
-"""Virtual IoT Machine Simulator routes (replaces physical ESP32/MQTT hardware in dev)."""
+"""Virtual IoT Machine Simulator routes (single events, sync demo cycle, and concurrent multi-machine runner)."""
 
 from __future__ import annotations
 
@@ -9,12 +9,18 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
+    ActiveCycleInfo,
     AutoCycleRequest,
     AutoCycleResponse,
+    MultiCycleStartRequest,
+    MultiCycleStartResponse,
+    MultiCycleStopRequest,
+    MultiCycleStopResponse,
     TelemetryEmitRequest,
     TelemetryRecordOut,
 )
 from app.services import simulator_service
+from app.services.simulator_service import SimulatorCycleManager
 from app.services.ws_manager import WebSocketManager
 
 router = APIRouter(prefix="/api/simulator", tags=["simulator"])
@@ -28,6 +34,14 @@ def _get_ws_manager(request: Request) -> WebSocketManager:
             detail="WebSocketManager is not initialized.",
         )
     return ws_manager
+
+
+def _get_cycle_manager(request: Request) -> SimulatorCycleManager:
+    manager: SimulatorCycleManager | None = getattr(request.app.state, "cycle_manager", None)
+    if manager is None:
+        manager = SimulatorCycleManager()
+        request.app.state.cycle_manager = manager
+    return manager
 
 
 @router.get(
@@ -66,7 +80,7 @@ async def emit_telemetry(
 @router.post(
     "/auto-cycle",
     response_model=AutoCycleResponse,
-    summary="Run a fast compressed 6-step demo wash/dry cycle and reconcile actual telemetry utility cost",
+    summary="Run a single synchronous compressed 6-step demo wash/dry cycle",
 )
 async def run_auto_cycle(
     payload: AutoCycleRequest,
@@ -83,3 +97,45 @@ async def run_auto_cycle(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.get(
+    "/cycles/active",
+    response_model=list[ActiveCycleInfo],
+    summary="List machines currently running concurrent background demo cycles",
+)
+async def list_active_cycles(
+    cycle_manager: SimulatorCycleManager = Depends(_get_cycle_manager),
+) -> list[ActiveCycleInfo]:
+    return cycle_manager.list_active()
+
+
+@router.post(
+    "/cycles/start",
+    response_model=MultiCycleStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start independent concurrent demo cycles on one or multiple machines simultaneously",
+)
+async def start_multi_cycles(
+    payload: MultiCycleStartRequest,
+    db_manager: DatabaseManager = Depends(get_db_manager),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+    ws_manager: WebSocketManager = Depends(_get_ws_manager),
+    cycle_manager: SimulatorCycleManager = Depends(_get_cycle_manager),
+) -> MultiCycleStartResponse:
+    try:
+        return await cycle_manager.start_cycles(db, db_manager.redis, ws_manager, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post(
+    "/cycles/stop",
+    response_model=MultiCycleStopResponse,
+    summary="Stop one, several, or all running concurrent simulator cycles",
+)
+async def stop_multi_cycles(
+    payload: MultiCycleStopRequest,
+    cycle_manager: SimulatorCycleManager = Depends(_get_cycle_manager),
+) -> MultiCycleStopResponse:
+    return await cycle_manager.stop_cycles(payload)

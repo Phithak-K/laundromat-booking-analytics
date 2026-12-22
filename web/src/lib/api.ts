@@ -1,4 +1,5 @@
 import type {
+  ActiveCycleInfo,
   AnalyticsForecastOut,
   AnalyticsSummaryOut,
   AutoCycleRequest,
@@ -22,7 +23,13 @@ import type {
   MachineOut,
   MachineStatus,
   MachineType,
+  MachineUnloadResponse,
   MachineUpdate,
+  MachineUsageSummaryOut,
+  MultiCycleStartRequest,
+  MultiCycleStartResponse,
+  MultiCycleStopRequest,
+  MultiCycleStopResponse,
   StoreSettingsOut,
   StoreSettingsUpdate,
   TelemetryEmitRequest,
@@ -153,6 +160,15 @@ export function updateMachine(
   });
 }
 
+export function unloadMachine(machineId: string): Promise<MachineUnloadResponse> {
+  return requestJson<MachineUnloadResponse>(
+    `/api/machines/${encodeURIComponent(machineId)}/unload`,
+    {
+      method: "POST",
+    }
+  );
+}
+
 export function listBookings(params?: {
   status?: BookingStatus;
   limit?: number;
@@ -264,6 +280,28 @@ export function runAutoCycle(payload: AutoCycleRequest): Promise<AutoCycleRespon
   });
 }
 
+export function listActiveCycles(): Promise<ActiveCycleInfo[]> {
+  return requestJson<ActiveCycleInfo[]>("/api/simulator/cycles/active");
+}
+
+export function startMultiCycles(
+  payload: MultiCycleStartRequest
+): Promise<MultiCycleStartResponse> {
+  return requestJson<MultiCycleStartResponse>("/api/simulator/cycles/start", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function stopMultiCycles(
+  payload: MultiCycleStopRequest
+): Promise<MultiCycleStopResponse> {
+  return requestJson<MultiCycleStopResponse>("/api/simulator/cycles/stop", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function getAnalyticsSummary(): Promise<AnalyticsSummaryOut> {
   return requestJson<AnalyticsSummaryOut>("/api/analytics/summary");
 }
@@ -272,7 +310,13 @@ export function getRevenueByTemperature(): Promise<TemperatureAnalyticsOut> {
   return requestJson<TemperatureAnalyticsOut>("/api/analytics/revenue-by-temperature");
 }
 
-export function getAnalyticsForecast(historyDays = 30): Promise<AnalyticsForecastOut> {
+export function getMachineUsage(recentLimit = 20): Promise<MachineUsageSummaryOut> {
+  return requestJson<MachineUsageSummaryOut>(
+    `/api/analytics/machine-usage?recent_limit=${encodeURIComponent(String(recentLimit))}`
+  );
+}
+
+export function getAnalyticsForecast(historyDays = 90): Promise<AnalyticsForecastOut> {
   return requestJson<AnalyticsForecastOut>(
     `/api/analytics/forecast?history_days=${encodeURIComponent(String(historyDays))}`
   );
@@ -283,6 +327,8 @@ export function seedHistoricalDemo(
 ): Promise<HistoricalSeedResponse> {
   return requestJson<HistoricalSeedResponse>("/api/analytics/seed-history", {
     method: "POST",
-    body: JSON.stringify(payload ?? { days: 21, clear_existing_demo: false }),
+    body: JSON.stringify(
+      payload ?? { days: 60, clear_existing_demo: false, include_weather_patterns: true }
+    ),
   });
 }

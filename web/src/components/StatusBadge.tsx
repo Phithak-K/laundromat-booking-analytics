@@ -6,22 +6,70 @@ import type {
 
 type AnyStatus = MachineStatus | BookingStatus | HoldingSlotStatus | "ok" | "degraded";
 
-const STATUS_STYLES: Record<AnyStatus, string> = {
-  AVAILABLE: "bg-emerald-50 text-emerald-700 ring-emerald-600/20",
-  EMPTY: "bg-emerald-50 text-emerald-700 ring-emerald-600/20",
-  ok: "bg-emerald-50 text-emerald-700 ring-emerald-600/20",
-  RESERVED: "bg-amber-50 text-amber-800 ring-amber-600/20",
-  CHECKED_IN: "bg-sky-50 text-sky-700 ring-sky-600/20",
-  RUNNING: "bg-indigo-50 text-indigo-700 ring-indigo-600/20",
-  WASH_COMPLETED: "bg-violet-50 text-violet-700 ring-violet-600/20",
-  MOVED_TO_HOLDING: "bg-orange-50 text-orange-800 ring-orange-600/20",
-  OCCUPIED: "bg-orange-50 text-orange-800 ring-orange-600/20",
-  COMPLETED: "bg-slate-100 text-slate-700 ring-slate-500/20",
-  CANCELLED: "bg-rose-50 text-rose-700 ring-rose-600/20",
-  EXPIRED: "bg-rose-50 text-rose-700 ring-rose-600/20",
-  OFFLINE: "bg-rose-50 text-rose-700 ring-rose-600/20",
-  MAINTENANCE: "bg-slate-200 text-slate-700 ring-slate-600/20",
-  degraded: "bg-amber-50 text-amber-800 ring-amber-600/20",
+const STATUS_STYLES: Record<AnyStatus, { pill: string; dot: string; pulse?: boolean }> = {
+  AVAILABLE: {
+    pill: "bg-emerald-500/12 text-emerald-300 ring-emerald-400/30 shadow-[0_0_16px_-4px_rgba(16,185,129,0.45)]",
+    dot: "bg-emerald-400",
+  },
+  EMPTY: {
+    pill: "bg-emerald-500/12 text-emerald-300 ring-emerald-400/30",
+    dot: "bg-emerald-400",
+  },
+  ok: {
+    pill: "bg-emerald-500/12 text-emerald-300 ring-emerald-400/30 shadow-[0_0_16px_-4px_rgba(16,185,129,0.45)]",
+    dot: "bg-emerald-400",
+  },
+  RESERVED: {
+    pill: "bg-amber-500/15 text-amber-300 ring-amber-400/35 shadow-[0_0_16px_-4px_rgba(245,158,11,0.45)]",
+    dot: "bg-amber-400",
+    pulse: true,
+  },
+  CHECKED_IN: {
+    pill: "bg-cyan-500/15 text-cyan-300 ring-cyan-400/35",
+    dot: "bg-cyan-400",
+  },
+  RUNNING: {
+    pill: "bg-indigo-500/20 text-indigo-200 ring-indigo-400/40 shadow-[0_0_18px_-4px_rgba(99,102,241,0.55)]",
+    dot: "bg-cyan-300",
+    pulse: true,
+  },
+  WASH_COMPLETED: {
+    pill: "bg-violet-500/20 text-violet-200 ring-violet-400/40 shadow-[0_0_18px_-4px_rgba(139,92,246,0.5)]",
+    dot: "bg-violet-400",
+  },
+  MOVED_TO_HOLDING: {
+    pill: "bg-pink-500/15 text-pink-200 ring-pink-400/35 shadow-[0_0_16px_-4px_rgba(236,72,153,0.4)]",
+    dot: "bg-pink-400",
+  },
+  OCCUPIED: {
+    pill: "bg-amber-500/15 text-amber-200 ring-amber-400/35",
+    dot: "bg-amber-400",
+  },
+  COMPLETED: {
+    pill: "bg-white/[0.06] text-slate-300 ring-white/15",
+    dot: "bg-slate-400",
+  },
+  CANCELLED: {
+    pill: "bg-rose-500/15 text-rose-300 ring-rose-400/30",
+    dot: "bg-rose-400",
+  },
+  EXPIRED: {
+    pill: "bg-rose-500/15 text-rose-300 ring-rose-400/30",
+    dot: "bg-rose-400",
+  },
+  OFFLINE: {
+    pill: "bg-rose-500/15 text-rose-300 ring-rose-400/30",
+    dot: "bg-rose-400",
+  },
+  MAINTENANCE: {
+    pill: "bg-slate-500/20 text-slate-300 ring-slate-400/30",
+    dot: "bg-slate-400",
+  },
+  degraded: {
+    pill: "bg-amber-500/15 text-amber-300 ring-amber-400/35",
+    dot: "bg-amber-400",
+    pulse: true,
+  },
 };
 
 interface StatusBadgeProps {
@@ -29,11 +77,14 @@ interface StatusBadgeProps {
 }
 
 export function StatusBadge({ status }: StatusBadgeProps) {
-  const styleClass = STATUS_STYLES[status];
+  const style = STATUS_STYLES[status];
   return (
     <span
-      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset ${styleClass}`}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-wide ring-1 ring-inset ${style.pill}`}
     >
+      <span
+        className={`h-1.5 w-1.5 rounded-full ${style.dot} ${style.pulse ? "sf-led-blinking" : ""}`}
+      />
       {status}
     </span>
   );

@@ -6,23 +6,34 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import asyncio
 from typing import Any
 
 from bson import ObjectId
+from fastapi import HTTPException
 import pytest
 
-from app.db import TELEMETRY_COLLECTION
+from app.db import CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION
 from app.schemas import (
     AutoCycleRequest,
     BookingCreate,
     BookingStatus,
     CostSource,
+    CycleSource,
+    CycleStartItem,
+    CycleTimingMode,
     ElectricityRateMode,
     MachineStatus,
+    MultiCycleStartRequest,
+    MultiCycleStopRequest,
+    PaymentMethod,
     StoreSettingsOut,
     TariffApplied,
+    TelemetryEventType,
     WaterTemperature,
+    WeatherCondition,
 )
+from app.seed import seed_historical_demo_data
 from app.services import booking_service, pricing_service, settings_service, simulator_service
 from app.services.analytics_service import compute_weighted_7day_forecast
 from app.services.ws_manager import WebSocketManager
@@ -172,3 +183,290 @@ def test_numpy_baseline_7day_forecast_decimal_safety_and_bounds() -> None:
         assert isinstance(p.projected_revenue_thb, Decimal)
         assert p.revenue_low_thb <= p.projected_revenue_thb <= p.revenue_high_thb
         assert p.projected_gross_margin_thb == p.projected_revenue_thb - p.projected_utility_cost_thb
+
+
+@pytest.mark.asyncio
+async def test_concurrent_multi_machine_simulator_runner() -> None:
+    m1 = _sample_machine_doc()
+    m1["code"] = "W-10A"
+    m2 = _sample_machine_doc()
+    m2["code"] = "W-14A"
+
+    db = _FakeDb(machines=[m1, m2])
+    db._collections[TELEMETRY_COLLECTION] = _TelemetryAggFakeCollection([])
+    redis_fake = _FakeRedis()
+    ws_manager = WebSocketManager()
+    manager = simulator_service.SimulatorCycleManager()
+
+    start_res = await manager.start_cycles(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        ws_manager,
+        MultiCycleStartRequest(
+            cycles=[
+                CycleStartItem(
+                    machine_id=str(m1["_id"]),
+                    water_temp=WaterTemperature.COLD,
+                    step_delay_ms=10,
+                ),
+                CycleStartItem(
+                    machine_id=str(m2["_id"]),
+                    water_temp=WaterTemperature.HOT,
+                    step_delay_ms=10,
+                ),
+            ]
+        ),
+    )
+
+    assert len(start_res.started) == 2
+    assert start_res.skipped_machine_ids == []
+
+    # Allow concurrent background tasks to finish all 6 steps each
+    await asyncio.sleep(0.25)
+
+    assert manager.list_active() == []
+    assert len(db[TELEMETRY_COLLECTION].docs) == 12
+    assert db.machines.docs[0]["status"] == MachineStatus.WASH_COMPLETED.value
+    assert db.machines.docs[1]["status"] == MachineStatus.WASH_COMPLETED.value
+    assert db.machines.docs[0]["cycle_count"] == 43
+    assert db.machines.docs[1]["cycle_count"] == 43
+    assert len(db[CYCLE_LOGS_COLLECTION].docs) == 2
+    assert {d["source"] for d in db[CYCLE_LOGS_COLLECTION].docs} == {CycleSource.SIMULATOR.value}
+
+
+@pytest.mark.asyncio
+async def test_realtime_mode_wall_clock_countdown_and_clean_stop() -> None:
+    machine = _sample_machine_doc()
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+    db._collections[TELEMETRY_COLLECTION] = _TelemetryAggFakeCollection([])
+    redis_fake = _FakeRedis()
+    ws_manager = WebSocketManager()
+    manager = simulator_service.SimulatorCycleManager()
+
+    res = await manager.start_cycles(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        ws_manager,
+        MultiCycleStartRequest(
+            cycles=[
+                CycleStartItem(
+                    machine_id=machine_id,
+                    water_temp=WaterTemperature.WARM,
+                    mode=CycleTimingMode.REALTIME,
+                    duration_minutes=30,
+                    realtime_tick_seconds=5,
+                    weather_condition=WeatherCondition.RAINY,
+                )
+            ]
+        ),
+    )
+
+    assert len(res.started) == 1
+    info = res.started[0]
+    assert info.mode == CycleTimingMode.REALTIME
+    assert info.duration_seconds_total == 1800
+    assert int(round((info.estimated_finish_at - info.started_at).total_seconds())) == 1800
+
+    await asyncio.sleep(0.1)
+    active = manager.list_active()
+    assert len(active) == 1
+    assert active[0].mode == CycleTimingMode.REALTIME
+    assert 1790 <= active[0].remaining_seconds <= 1800
+    assert len(db[TELEMETRY_COLLECTION].docs) >= 1
+
+    stop_res = await manager.stop_cycles(MultiCycleStopRequest(machine_ids=[machine_id]))
+    assert stop_res.stopped_machine_ids == [machine_id]
+    assert manager.list_active() == []
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+
+
+@pytest.mark.asyncio
+async def test_90day_synthetic_history_generates_weather_and_syncs_cycle_counts() -> None:
+    db = _FakeDb()
+    db._collections[TELEMETRY_COLLECTION] = _TelemetryAggFakeCollection([])
+
+    res = await seed_historical_demo_data(
+        db,  # type: ignore[arg-type]
+        days=90,
+        clear_existing_demo=True,
+        include_weather_patterns=True,
+    )
+
+    assert res.days_generated == 90
+    assert res.bookings_inserted >= 500
+    assert res.cycle_logs_inserted == res.bookings_inserted
+    assert res.machines_cycle_counts_synced is True
+
+    logged_weathers = {d["weather_condition"] for d in db[CYCLE_LOGS_COLLECTION].docs}
+    assert logged_weathers == {
+        WeatherCondition.SUNNY.value,
+        WeatherCondition.CLOUDY.value,
+        WeatherCondition.RAINY.value,
+    }
+
+    # Verify each machine's `cycle_count` matches its logged synthetic cycles
+    total_machine_cycles = sum(int(m["cycle_count"]) for m in db.machines.docs)
+    assert total_machine_cycles == res.cycle_logs_inserted
+
+
+def test_seasonal_weekday_multipliers_boost_weekend_forecast() -> None:
+    # Tuesday 2026-12-22 -> days +4 (Sat) and +5 (Sun)
+    anchor = datetime(2026, 12, 22, 10, 0, tzinfo=settings_service.BANGKOK_TZ)
+    revs = [Decimal("600.00") for _ in range(14)]
+    costs = [Decimal("80.00") for _ in range(14)]
+    multipliers = {0: 0.90, 1: 0.90, 2: 0.90, 3: 0.95, 4: 1.00, 5: 1.25, 6: 1.25}
+
+    points = compute_weighted_7day_forecast(
+        revs,
+        costs,
+        start_date_bkk=anchor,
+        weekday_multipliers=multipliers,
+    )
+    wed_point = points[0]  # 2026-12-23 (Wed, factor 0.90)
+    sat_point = points[3]  # 2026-12-26 (Sat, factor 1.25)
+    assert sat_point.projected_revenue_thb > wed_point.projected_revenue_thb
+    assert sat_point.projected_gross_margin_thb == sat_point.projected_revenue_thb - sat_point.projected_utility_cost_thb
+
+
+@pytest.mark.asyncio
+async def test_coin_payment_validation_change_calculation_and_unload_flow() -> None:
+    machine = _sample_machine_doc()  # base 40 + hot 20 = 60 THB
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+    db._collections[TELEMETRY_COLLECTION] = _TelemetryAggFakeCollection([])
+    redis_fake = _FakeRedis()
+    ws_manager = WebSocketManager()
+    manager = simulator_service.SimulatorCycleManager()
+
+    # 1) Underpaid coin insertion (30 THB < 60 THB) must be rejected with 422
+    with pytest.raises(HTTPException) as exc_underpaid:
+        await manager.start_cycles(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            ws_manager,
+            MultiCycleStartRequest(
+                cycles=[
+                    CycleStartItem(
+                        machine_id=machine_id,
+                        water_temp=WaterTemperature.HOT,
+                        mode=CycleTimingMode.DEMO,
+                        step_delay_ms=5,
+                        payment_method=PaymentMethod.COIN,
+                        payment_inserted_thb=Decimal("30.00"),
+                    )
+                ]
+            ),
+        )
+    assert exc_underpaid.value.status_code == 422
+
+    # 2) Paying 100 THB for 60 THB HOT wash -> exact 40 THB change + logged to machine_cycle_logs
+    start_res = await manager.start_cycles(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        ws_manager,
+        MultiCycleStartRequest(
+            cycles=[
+                CycleStartItem(
+                    machine_id=machine_id,
+                    water_temp=WaterTemperature.HOT,
+                    mode=CycleTimingMode.DEMO,
+                    step_delay_ms=10,
+                    payment_method=PaymentMethod.COIN,
+                    payment_inserted_thb=Decimal("100.00"),
+                )
+            ]
+        ),
+    )
+    assert start_res.started[0].required_amount_thb == Decimal("60.00")
+    assert start_res.started[0].amount_inserted_thb == Decimal("100.00")
+    assert start_res.started[0].change_returned_thb == Decimal("40.00")
+
+    await asyncio.sleep(0.2)
+    assert db.machines.docs[0]["status"] == MachineStatus.WASH_COMPLETED.value
+    assert len(db[CYCLE_LOGS_COLLECTION].docs) == 1
+    log_doc = db[CYCLE_LOGS_COLLECTION].docs[0]
+    assert log_doc["payment_method"] == PaymentMethod.COIN.value
+    assert decimal128_to_decimal(log_doc["amount_inserted_thb"]) == Decimal("100.00")
+    assert decimal128_to_decimal(log_doc["change_returned_thb"]) == Decimal("40.00")
+
+    # 3) Unloading finished laundry returns machine to AVAILABLE and emits DOOR_OPENED
+    unload_res = await simulator_service.unload_machine_laundry(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        ws_manager,
+        machine_id,
+    )
+    assert unload_res.machine.status == MachineStatus.AVAILABLE
+    assert unload_res.door_event_emitted is True
+    assert db[TELEMETRY_COLLECTION].docs[-1]["event_type"] == TelemetryEventType.DOOR_OPENED.value
+
+    # 4) Unloading an already-AVAILABLE machine returns 409 Conflict
+    with pytest.raises(HTTPException) as exc_already_free:
+        await simulator_service.unload_machine_laundry(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            ws_manager,
+            machine_id,
+        )
+    assert exc_already_free.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_booking_paid_start_auto_completes_and_logs_payment_details() -> None:
+    machine = _sample_machine_doc()  # base 40 + warm 10 = 50 THB
+    machine_id = str(machine["_id"])
+    db = _FakeDb(machines=[machine])
+    db._collections[TELEMETRY_COLLECTION] = _TelemetryAggFakeCollection([])
+    redis_fake = _FakeRedis()
+    ws_manager = WebSocketManager()
+    manager = simulator_service.SimulatorCycleManager()
+
+    # Customer reserves -> checks in -> inserts 100 THB coin -> auto-runs -> finishes WASH_COMPLETED
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Ploy", water_temp=WaterTemperature.WARM),
+    )
+
+    start_res = await manager.start_cycles(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        ws_manager,
+        MultiCycleStartRequest(
+            cycles=[
+                CycleStartItem(
+                    machine_id=machine_id,
+                    water_temp=WaterTemperature.WARM,
+                    mode=CycleTimingMode.DEMO,
+                    step_delay_ms=10,
+                    payment_method=PaymentMethod.COIN,
+                    payment_inserted_thb=Decimal("100.00"),
+                    booking_id=booking.id,
+                )
+            ]
+        ),
+    )
+    assert start_res.started[0].required_amount_thb == Decimal("50.00")
+    assert start_res.started[0].change_returned_thb == Decimal("50.00")
+
+    await asyncio.sleep(0.25)
+
+    assert db.bookings.docs[0]["status"] == BookingStatus.WASH_COMPLETED.value
+    assert len(db[CYCLE_LOGS_COLLECTION].docs) == 1
+    log_doc = db[CYCLE_LOGS_COLLECTION].docs[0]
+    assert log_doc["source"] == CycleSource.BOOKING.value
+    assert log_doc["payment_method"] == PaymentMethod.COIN.value
+    assert decimal128_to_decimal(log_doc["amount_inserted_thb"]) == Decimal("100.00")
+    assert decimal128_to_decimal(log_doc["change_returned_thb"]) == Decimal("50.00")
+
+    # Unloading booked machine marks booking COMPLETED and machine AVAILABLE
+    unload_res = await simulator_service.unload_machine_laundry(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        ws_manager,
+        machine_id,
+    )
+    assert unload_res.machine.status == MachineStatus.AVAILABLE
+    assert unload_res.completed_booking_id == booking.id
+    assert db.bookings.docs[0]["status"] == BookingStatus.COMPLETED.value

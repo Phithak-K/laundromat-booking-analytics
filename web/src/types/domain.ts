@@ -48,6 +48,10 @@ export type ElectricityRateMode = "FLAT" | "TOU";
 export type TariffApplied = "FLAT" | "TOU_ON_PEAK" | "TOU_OFF_PEAK";
 export type CostSource = "TELEMETRY" | "ESTIMATED";
 export type CongestionLevel = "LOW" | "MEDIUM" | "HIGH";
+export type CycleTimingMode = "DEMO" | "REALTIME";
+export type CycleSource = "BOOKING" | "SIMULATOR" | "SYNTHETIC_HISTORY";
+export type WeatherCondition = "SUNNY" | "CLOUDY" | "RAINY";
+export type PaymentMethod = "COIN" | "QR_PROMPTPAY" | "BOOKING_PREPAID";
 
 export interface MongoHealthStatus {
   connected: boolean;
@@ -124,6 +128,12 @@ export interface MachineOut {
   updated_at: IsoDateString;
 }
 
+export interface MachineUnloadResponse {
+  machine: MachineOut;
+  completed_booking_id: ObjectIdString | null;
+  door_event_emitted: boolean;
+}
+
 export interface MachineCreate {
   code: string;
   label: string;
@@ -172,6 +182,9 @@ export interface BookingTransitionRequest {
   target_status: BookingStatus;
   holding_slot_code?: string | null;
   note?: string | null;
+  payment_method?: PaymentMethod | null;
+  amount_inserted_thb?: DecimalString | null;
+  change_returned_thb?: DecimalString | null;
 }
 
 export interface BookingOut {
@@ -292,16 +305,134 @@ export interface AutoCycleResponse {
   updated_booking_id: ObjectIdString | null;
 }
 
+export interface CycleStartItem {
+  machine_id: ObjectIdString;
+  water_temp: WaterTemperature;
+  mode?: CycleTimingMode;
+  duration_minutes?: number;
+  step_delay_ms?: number;
+  stagger_delay_ms?: number;
+  realtime_tick_seconds?: number;
+  weather_condition?: WeatherCondition;
+  payment_method?: PaymentMethod;
+  payment_inserted_thb?: DecimalString | null;
+  booking_id?: ObjectIdString | null;
+}
+
+export interface MultiCycleStartRequest {
+  cycles: CycleStartItem[];
+}
+
+export interface ActiveCycleInfo {
+  machine_id: ObjectIdString;
+  machine_code: string;
+  water_temp: WaterTemperature;
+  mode: CycleTimingMode;
+  payment_method: PaymentMethod;
+  required_amount_thb: DecimalString;
+  amount_inserted_thb: DecimalString;
+  change_returned_thb: DecimalString;
+  started_at: IsoDateString;
+  estimated_finish_at: IsoDateString;
+  duration_seconds_total: number;
+  remaining_seconds: number;
+  current_step: number;
+  total_steps: number;
+}
+
+export interface MultiCycleStartResponse {
+  started: ActiveCycleInfo[];
+  skipped_machine_ids: ObjectIdString[];
+}
+
+export interface MultiCycleStopRequest {
+  machine_ids?: ObjectIdString[] | null;
+  stop_all?: boolean;
+}
+
+export interface MultiCycleStopResponse {
+  stopped_machine_ids: ObjectIdString[];
+}
+
 export interface HistoricalSeedRequest {
   days?: number;
   clear_existing_demo?: boolean;
+  include_weather_patterns?: boolean;
 }
 
 export interface HistoricalSeedResponse {
   days_generated: number;
   bookings_inserted: number;
+  cycle_logs_inserted: number;
   telemetry_inserted: number;
+  machines_cycle_counts_synced: boolean;
   skipped_existing: boolean;
+}
+
+export interface MachineCycleLogOut {
+  id: ObjectIdString;
+  machine_id: ObjectIdString;
+  machine_code: string;
+  machine_type: MachineType;
+  capacity_kg: number;
+  cycle_number: number;
+  source: CycleSource;
+  timing_mode: CycleTimingMode;
+  booking_id: ObjectIdString | null;
+  water_temp: WaterTemperature;
+  weather_condition: WeatherCondition;
+  is_weekend: boolean;
+  started_at: IsoDateString;
+  completed_at: IsoDateString;
+  planned_duration_minutes: number;
+  actual_duration_seconds: number;
+  energy_kwh: DecimalString;
+  electricity_cost_thb: DecimalString;
+  water_cost_thb: DecimalString;
+  total_utility_cost_thb: DecimalString;
+  revenue_thb: DecimalString;
+  gross_margin_thb: DecimalString;
+  payment_method: PaymentMethod;
+  amount_inserted_thb: DecimalString | null;
+  change_returned_thb: DecimalString;
+  tariff_applied: TariffApplied;
+}
+
+export interface MachineUsageStatsItem {
+  machine_id: ObjectIdString;
+  machine_code: string;
+  machine_type: MachineType;
+  capacity_kg: number;
+  cycle_count: number;
+  logged_cycles: number;
+  booking_cycles: number;
+  simulator_cycles: number;
+  synthetic_cycles: number;
+  cold_cycles: number;
+  warm_cycles: number;
+  hot_cycles: number;
+  total_kwh: DecimalString;
+  total_revenue_thb: DecimalString;
+  total_utility_cost_thb: DecimalString;
+  total_gross_margin_thb: DecimalString;
+  avg_revenue_per_cycle_thb: DecimalString;
+  maintenance_threshold_cycles: number;
+  last_used_at: IsoDateString | null;
+}
+
+export interface MachineUsageSummaryOut {
+  generated_at: IsoDateString;
+  total_logged_cycles: number;
+  machines: MachineUsageStatsItem[];
+  recent_logs: MachineCycleLogOut[];
+}
+
+export interface WeatherDemandImpact {
+  weather_condition: WeatherCondition;
+  days_observed: number;
+  avg_cycles_per_day: DecimalString;
+  dryer_share_pct: DecimalString;
+  avg_daily_revenue_thb: DecimalString;
 }
 
 export interface TemperatureBreakdownItem {
@@ -369,8 +500,10 @@ export interface AnalyticsForecastOut {
   generated_at: IsoDateString;
   method: string;
   history_days_used: number;
+  total_cycles_analyzed: number;
   caveat: string;
   next_7_days: DailyForecastPoint[];
   peak_hours: PeakHourSlot[];
+  weather_impact: WeatherDemandImpact[];
   maintenance_projections: MaintenanceProjection[];
 }

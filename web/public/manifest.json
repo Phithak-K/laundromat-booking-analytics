@@ -4,8 +4,8 @@
   "description": "Smart laundromat queue booking, virtual holding locker, and NoSQL analytics.",
   "start_url": "/book",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#0284c7",
+  "background_color": "#09090f",
+  "theme_color": "#09090f",
   "orientation": "portrait-primary",
   "categories": ["utilities", "lifestyle"]
 }

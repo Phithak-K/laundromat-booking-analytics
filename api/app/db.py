@@ -21,6 +21,7 @@ from app.config import Settings
 logger = logging.getLogger(__name__)
 
 TELEMETRY_COLLECTION = "machine_telemetry"
+CYCLE_LOGS_COLLECTION = "machine_cycle_logs"
 TELEMETRY_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 
 # MongoDB partialFilterExpression does NOT support $ne / $nin; always enumerate with $in.
@@ -177,6 +178,55 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "tou_off_peak_rate_per_kwh_thb": {"bsonType": "decimal"},
             "water_rate_per_m3_thb": {"bsonType": "decimal"},
             "holding_grace_period_minutes": {"bsonType": "int", "minimum": 5, "maximum": 60},
+        },
+    },
+    "machine_cycle_logs": {
+        "bsonType": "object",
+        "required": [
+            "machine_id",
+            "machine_code",
+            "machine_type",
+            "capacity_kg",
+            "cycle_number",
+            "source",
+            "timing_mode",
+            "water_temp",
+            "weather_condition",
+            "is_weekend",
+            "started_at",
+            "completed_at",
+            "planned_duration_minutes",
+            "actual_duration_seconds",
+            "energy_kwh",
+            "electricity_cost_thb",
+            "water_cost_thb",
+            "total_utility_cost_thb",
+            "revenue_thb",
+            "gross_margin_thb",
+            "tariff_applied",
+        ],
+        "properties": {
+            "machine_id": {"bsonType": "objectId"},
+            "machine_code": {"bsonType": "string", "minLength": 2, "maxLength": 20},
+            "machine_type": {"enum": ["WASHER", "DRYER"]},
+            "capacity_kg": {"bsonType": "int", "minimum": 5, "maximum": 50},
+            "cycle_number": {"bsonType": "int", "minimum": 1},
+            "source": {"enum": ["BOOKING", "SIMULATOR", "SYNTHETIC_HISTORY"]},
+            "timing_mode": {"enum": ["DEMO", "REALTIME"]},
+            "water_temp": {"enum": ["COLD", "WARM", "HOT"]},
+            "weather_condition": {"enum": ["SUNNY", "CLOUDY", "RAINY"]},
+            "is_weekend": {"bsonType": "bool"},
+            "started_at": {"bsonType": "date"},
+            "completed_at": {"bsonType": "date"},
+            "planned_duration_minutes": {"bsonType": "int", "minimum": 1, "maximum": 240},
+            "actual_duration_seconds": {"bsonType": "int", "minimum": 0},
+            "energy_kwh": {"bsonType": "decimal"},
+            "electricity_cost_thb": {"bsonType": "decimal"},
+            "water_cost_thb": {"bsonType": "decimal"},
+            "total_utility_cost_thb": {"bsonType": "decimal"},
+            "revenue_thb": {"bsonType": "decimal"},
+            "gross_margin_thb": {"bsonType": "decimal"},
+            "tariff_applied": {"enum": ["FLAT", "TOU_ON_PEAK", "TOU_OFF_PEAK"]},
         },
     },
 }
@@ -351,6 +401,20 @@ class DatabaseManager:
         await self.db[TELEMETRY_COLLECTION].create_index(
             [("meta.machine_code", ASCENDING), ("timestamp", DESCENDING)],
             name="idx_telemetry_machine_time",
+        )
+
+        # machine_cycle_logs immutable cycle ledger indexes
+        await self.db[CYCLE_LOGS_COLLECTION].create_index(
+            [("machine_id", ASCENDING), ("completed_at", DESCENDING)],
+            name="idx_cycle_logs_machine_completed",
+        )
+        await self.db[CYCLE_LOGS_COLLECTION].create_index(
+            [("completed_at", DESCENDING)],
+            name="idx_cycle_logs_completed",
+        )
+        await self.db[CYCLE_LOGS_COLLECTION].create_index(
+            [("source", ASCENDING), ("weather_condition", ASCENDING), ("completed_at", DESCENDING)],
+            name="idx_cycle_logs_source_weather",
         )
         logger.info("Ensured MongoDB indexes and Time-Series collection.")
 

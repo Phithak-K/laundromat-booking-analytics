@@ -13,6 +13,7 @@ from app.schemas import (
     AnalyticsSummaryOut,
     HistoricalSeedRequest,
     HistoricalSeedResponse,
+    MachineUsageSummaryOut,
     TemperatureAnalyticsOut,
 )
 from app.seed import seed_historical_demo_data
@@ -44,12 +45,24 @@ async def get_revenue_by_temperature(
 
 
 @router.get(
+    "/machine-usage",
+    response_model=MachineUsageSummaryOut,
+    summary="Per-machine cycle count ledger summary (BOOKING/SIMULATOR/SYNTHETIC) and recent cycle logs",
+)
+async def get_machine_usage(
+    recent_limit: int = Query(default=20, ge=1, le=100),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> MachineUsageSummaryOut:
+    return await analytics_service.get_machine_usage_summary(db, recent_limit=recent_limit)
+
+
+@router.get(
     "/forecast",
     response_model=AnalyticsForecastOut,
-    summary="Baseline Statistical Forecast (7-day WMA ± SD, peak hours, maintenance projection)",
+    summary="Baseline Statistical Forecast (7-day seasonal WMA ± SD, peak hours, weather impact, maintenance)",
 )
 async def get_analytics_forecast(
-    history_days: int = Query(default=30, ge=7, le=90),
+    history_days: int = Query(default=90, ge=7, le=90),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> AnalyticsForecastOut:
     return await analytics_service.get_baseline_forecast(db, history_days=history_days)
@@ -58,7 +71,7 @@ async def get_analytics_forecast(
 @router.post(
     "/seed-history",
     response_model=HistoricalSeedResponse,
-    summary="Seed 7–60 days of deterministic synthetic bookings & telemetry for analytics demos",
+    summary="Seed 7–90 days of synthetic bookings, machine_cycle_logs, weather patterns, and telemetry",
 )
 async def seed_historical_analytics_demo(
     payload: HistoricalSeedRequest,
@@ -68,4 +81,5 @@ async def seed_historical_analytics_demo(
         db,
         days=payload.days,
         clear_existing_demo=payload.clear_existing_demo,
+        include_weather_patterns=payload.include_weather_patterns,
     )

@@ -9,11 +9,14 @@ from typing import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pymongo.errors import PyMongoError
 
 from app.config import Settings, get_settings
 from app.db import DatabaseManager
 from app.routes import analytics, bookings, health, holding, machines, settings as settings_route, simulator
 from app.seed import seed_initial_data
+from app.services.simulator_service import SimulatorCycleManager
 from app.services.ws_manager import WebSocketManager
 
 logger = logging.getLogger(__name__)
@@ -27,9 +30,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     db_manager = DatabaseManager(settings)
     ws_manager = WebSocketManager()
+    cycle_manager = SimulatorCycleManager()
 
     app.state.db_manager = db_manager
     app.state.ws_manager = ws_manager
+    app.state.cycle_manager = cycle_manager
 
     await db_manager.connect()
 
@@ -45,6 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await cycle_manager.stop_all()
         await ws_manager.stop_change_stream_watcher()
         await db_manager.close()
 
@@ -82,6 +88,19 @@ def create_app() -> FastAPI:
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         return response
+
+    @app.exception_handler(PyMongoError)
+    async def handle_pymongo_error(request: Request, exc: PyMongoError) -> JSONResponse:
+        logger.warning("MongoDB error on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": (
+                    "MongoDB is currently unreachable (port 27018). "
+                    "Start Docker Desktop and run 'docker compose up -d --build'."
+                )
+            },
+        )
 
     app.include_router(health.router)
     app.include_router(settings_route.router)

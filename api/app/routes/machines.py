@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pymongo import ASCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
@@ -15,9 +15,11 @@ from app.schemas import (
     MachineOut,
     MachineStatus,
     MachineType,
+    MachineUnloadResponse,
     MachineUpdate,
 )
-from app.services import booking_service
+from app.services import booking_service, simulator_service
+from app.services.ws_manager import WebSocketManager
 from app.utils.serializers import (
     prepare_mongo_doc,
     serialize_mongo_doc,
@@ -131,3 +133,26 @@ async def update_machine(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
 
     return MachineOut.model_validate(serialize_mongo_doc(updated_doc))
+
+
+@router.post(
+    "/{machine_id}/unload",
+    response_model=MachineUnloadResponse,
+    summary="Open cabinet door to unload finished laundry (WASH_COMPLETED -> AVAILABLE)",
+)
+async def unload_machine(
+    machine_id: str,
+    request: Request,
+    db_manager: DatabaseManager = Depends(get_db_manager),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> MachineUnloadResponse:
+    ws_manager: WebSocketManager | None = getattr(request.app.state, "ws_manager", None)
+    try:
+        return await simulator_service.unload_machine_laundry(
+            db,
+            db_manager.redis,
+            ws_manager,
+            machine_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc

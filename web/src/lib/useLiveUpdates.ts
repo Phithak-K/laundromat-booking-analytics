@@ -3,12 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import { getWebSocketBaseUrl } from "@/lib/api";
+import type { TelemetryRecordOut } from "@/types/domain";
 
 export type LiveSocketStatus = "connecting" | "connected" | "offline";
 
 interface LiveMessageEnvelope {
   type?: string;
   collection?: string;
+  data?: unknown;
 }
 
 function parseEnvelope(raw: string): LiveMessageEnvelope | null {
@@ -23,17 +25,36 @@ function parseEnvelope(raw: string): LiveMessageEnvelope | null {
   }
 }
 
+function isTelemetryRecord(value: unknown): value is TelemetryRecordOut {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.timestamp === "string" &&
+    typeof obj.event_type === "string" &&
+    typeof obj.drum_rpm === "number" &&
+    typeof obj.meta === "object" &&
+    obj.meta !== null
+  );
+}
+
 /**
  * Subscribe to FastAPI `/ws/live` (bridging MongoDB Change Streams & simulator telemetry).
- * Debounces bursts of events so React views refresh smoothly without redundant fetches.
+ * Debounces bursts for full data refreshes while optionally firing `onTelemetry` immediately
+ * so visual gauges (e.g. WashingMachineVisual) respond frame-by-frame.
  */
 export function useLiveUpdates(
   onEvent: () => void,
-  eventTypes: ReadonlyArray<string> = ["change_stream", "telemetry"]
+  eventTypes: ReadonlyArray<string> = ["change_stream", "telemetry"],
+  onTelemetry?: (record: TelemetryRecordOut) => void
 ): LiveSocketStatus {
   const [status, setStatus] = useState<LiveSocketStatus>("connecting");
   const callbackRef = useRef<() => void>(onEvent);
   const eventTypesRef = useRef<ReadonlyArray<string>>(eventTypes);
+  const telemetryCallbackRef = useRef<((record: TelemetryRecordOut) => void) | undefined>(
+    onTelemetry
+  );
 
   useEffect(() => {
     callbackRef.current = onEvent;
@@ -42,6 +63,10 @@ export function useLiveUpdates(
   useEffect(() => {
     eventTypesRef.current = eventTypes;
   }, [eventTypes]);
+
+  useEffect(() => {
+    telemetryCallbackRef.current = onTelemetry;
+  }, [onTelemetry]);
 
   useEffect(() => {
     let closed = false;
@@ -72,7 +97,19 @@ export function useLiveUpdates(
           return;
         }
         const envelope = parseEnvelope(event.data);
-        if (!envelope?.type || !eventTypesRef.current.includes(envelope.type)) {
+        if (!envelope?.type) {
+          return;
+        }
+
+        if (
+          envelope.type === "telemetry" &&
+          telemetryCallbackRef.current &&
+          isTelemetryRecord(envelope.data)
+        ) {
+          telemetryCallbackRef.current(envelope.data);
+        }
+
+        if (!eventTypesRef.current.includes(envelope.type)) {
           return;
         }
         if (debounceTimer !== null) {

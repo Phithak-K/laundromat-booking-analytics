@@ -14,7 +14,7 @@ from bson import ObjectId
 from fastapi import HTTPException
 import pytest
 
-from app.db import COLLECTION_JSON_SCHEMAS, TELEMETRY_COLLECTION
+from app.db import COLLECTION_JSON_SCHEMAS, CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION
 from app.schemas import (
     BookingCreate,
     BookingStatus,
@@ -53,6 +53,13 @@ def _matches_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
                         return False
                 elif op == "$nin":
                     if val in target:
+                        return False
+                elif op == "$ne":
+                    if val == target:
+                        return False
+                elif op == "$regex":
+                    import re
+                    if not isinstance(val, str) or not re.search(target, val):
                         return False
                 else:
                     raise NotImplementedError(f"Unsupported operator in test fake: {op}")
@@ -122,6 +129,16 @@ class _FakeCollection:
         self.docs.append(copy_doc)
         return _FakeInsertResult(oid)
 
+    async def insert_many(self, docs: list[dict[str, Any]]) -> None:
+        for d in docs:
+            await self.insert_one(d)
+
+    async def count_documents(self, flt: dict[str, Any]) -> int:
+        return sum(1 for d in self.docs if _matches_filter(d, flt))
+
+    async def delete_many(self, flt: dict[str, Any]) -> None:
+        self.docs = [d for d in self.docs if not _matches_filter(d, flt)]
+
     async def update_one(
         self,
         flt: dict[str, Any],
@@ -135,9 +152,16 @@ class _FakeCollection:
                 _apply_update(doc, update)
                 return _FakeUpdateResult(1, 1)
         if upsert and "$setOnInsert" in update:
-            self.docs.append(deepcopy(update["$setOnInsert"]))
-            return _FakeUpdateResult(0, 1)
-        return _FakeUpdateResult(0, 0)
+            new_doc = deepcopy(update["$setOnInsert"])
+            oid = new_doc.get("_id") or ObjectId()
+            new_doc["_id"] = oid
+            self.docs.append(new_doc)
+            res = _FakeUpdateResult(0, 1)
+            res.upserted_id = oid  # type: ignore[attr-defined]
+            return res
+        res = _FakeUpdateResult(0, 0)
+        res.upserted_id = None  # type: ignore[attr-defined]
+        return res
 
     async def aggregate(self, pipeline: list[dict[str, Any]]) -> _FakeCursor:
         _ = pipeline
@@ -210,8 +234,10 @@ class _FakeDb:
         self.bookings = _FakeCollection(bookings)
         self.holding_slots = _FakeCollection(holding_slots)
         self.store_settings = _FakeCollection([prepare_mongo_doc(settings_service.default_store_settings_doc())])
+        self.machine_cycle_logs = _FakeCollection([])
         self._collections: dict[str, _FakeCollection] = {
             TELEMETRY_COLLECTION: _FakeCollection([]),
+            CYCLE_LOGS_COLLECTION: self.machine_cycle_logs,
         }
 
     def __getitem__(self, name: str) -> _FakeCollection:
@@ -281,6 +307,7 @@ def test_json_schema_validators_cover_core_collections() -> None:
         "bookings",
         "holding_slots",
         "store_settings",
+        "machine_cycle_logs",
     }
     assert COLLECTION_JSON_SCHEMAS["machines"]["properties"]["cycle_count"]["bsonType"] == "int"
     assert (
@@ -297,6 +324,11 @@ def test_json_schema_validators_cover_core_collections() -> None:
         "FLAT",
         "TOU",
     ]
+    assert COLLECTION_JSON_SCHEMAS["machine_cycle_logs"]["properties"]["timing_mode"]["enum"] == [
+        "DEMO",
+        "REALTIME",
+    ]
+    assert COLLECTION_JSON_SCHEMAS["machine_cycle_logs"]["properties"]["energy_kwh"]["bsonType"] == "decimal"
 
 
 def test_locker_pin_hashing_and_constant_time_verification() -> None:
@@ -423,6 +455,9 @@ async def test_cycle_count_atomic_inc_and_graceful_turnover_transactions() -> No
     )
     assert done.wash_completed_at is not None
     assert db.machines.docs[0]["cycle_count"] == 43
+    assert len(db.machine_cycle_logs.docs) == 1
+    assert db.machine_cycle_logs.docs[0]["cycle_number"] == 43
+    assert db.machine_cycle_logs.docs[0]["source"] == "BOOKING"
 
     # 2) Move to LOCKER via multi-document transaction -> frees machine + issues one-time 4-digit PIN
     assign_res = await holding_service.assign_booking_to_holding_slot(

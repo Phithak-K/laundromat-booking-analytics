@@ -138,6 +138,29 @@ class CongestionLevel(StrEnum):
     HIGH = "HIGH"
 
 
+class CycleTimingMode(StrEnum):
+    DEMO = "DEMO"
+    REALTIME = "REALTIME"
+
+
+class CycleSource(StrEnum):
+    BOOKING = "BOOKING"
+    SIMULATOR = "SIMULATOR"
+    SYNTHETIC_HISTORY = "SYNTHETIC_HISTORY"
+
+
+class WeatherCondition(StrEnum):
+    SUNNY = "SUNNY"
+    CLOUDY = "CLOUDY"
+    RAINY = "RAINY"
+
+
+class PaymentMethod(StrEnum):
+    COIN = "COIN"
+    QR_PROMPTPAY = "QR_PROMPTPAY"
+    BOOKING_PREPAID = "BOOKING_PREPAID"
+
+
 # Strict finite-state transition contract for bookings
 ALLOWED_BOOKING_TRANSITIONS: dict[BookingStatus, set[BookingStatus]] = {
     BookingStatus.RESERVED: {
@@ -290,6 +313,12 @@ class MachineOut(BaseModel):
     updated_at: UtcDatetime
 
 
+class MachineUnloadResponse(BaseModel):
+    machine: MachineOut
+    completed_booking_id: PyObjectId | None = None
+    door_event_emitted: bool = True
+
+
 # ---------------------------------------------------------------------------
 # Booking Schemas (2-Tier Cost: Estimated Snapshot + Actual Telemetry Cost)
 # ---------------------------------------------------------------------------
@@ -332,6 +361,9 @@ class BookingTransitionRequest(BaseModel):
     target_status: BookingStatus
     holding_slot_code: str | None = Field(default=None, max_length=20)
     note: str | None = Field(default=None, max_length=200)
+    payment_method: PaymentMethod | None = None
+    amount_inserted_thb: MoneyDecimal | None = Field(default=None, ge=Decimal("0.00"))
+    change_returned_thb: MoneyDecimal | None = Field(default=None, ge=Decimal("0.00"))
 
 
 class BookingOut(BaseModel):
@@ -485,6 +517,61 @@ class AutoCycleResponse(BaseModel):
     updated_booking_id: PyObjectId | None = None
 
 
+class CycleStartItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    machine_id: PyObjectId
+    water_temp: WaterTemperature = WaterTemperature.WARM
+    mode: CycleTimingMode = CycleTimingMode.DEMO
+    duration_minutes: int = Field(default=30, ge=1, le=120)
+    step_delay_ms: int = Field(default=1600, ge=0, le=5000)
+    stagger_delay_ms: int = Field(default=0, ge=0, le=5000)
+    realtime_tick_seconds: int = Field(default=15, ge=1, le=60)
+    weather_condition: WeatherCondition = WeatherCondition.SUNNY
+    payment_method: PaymentMethod = PaymentMethod.COIN
+    payment_inserted_thb: MoneyDecimal | None = Field(default=None, ge=Decimal("0.00"))
+    booking_id: PyObjectId | None = None
+
+
+class MultiCycleStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cycles: list[CycleStartItem] = Field(min_length=1, max_length=20)
+
+
+class ActiveCycleInfo(BaseModel):
+    machine_id: PyObjectId
+    machine_code: str
+    water_temp: WaterTemperature
+    mode: CycleTimingMode = CycleTimingMode.DEMO
+    payment_method: PaymentMethod = PaymentMethod.COIN
+    required_amount_thb: MoneyDecimal = Decimal("0.00")
+    amount_inserted_thb: MoneyDecimal = Decimal("0.00")
+    change_returned_thb: MoneyDecimal = Decimal("0.00")
+    started_at: UtcDatetime
+    estimated_finish_at: UtcDatetime
+    duration_seconds_total: int = Field(ge=1)
+    remaining_seconds: int = Field(ge=0)
+    current_step: int
+    total_steps: int
+
+
+class MultiCycleStartResponse(BaseModel):
+    started: list[ActiveCycleInfo]
+    skipped_machine_ids: list[PyObjectId]
+
+
+class MultiCycleStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    machine_ids: list[PyObjectId] | None = None
+    stop_all: bool = False
+
+
+class MultiCycleStopResponse(BaseModel):
+    stopped_machine_ids: list[PyObjectId]
+
+
 # ---------------------------------------------------------------------------
 # Analytics & Baseline Statistical Forecast Schemas
 # ---------------------------------------------------------------------------
@@ -493,15 +580,86 @@ class AutoCycleResponse(BaseModel):
 class HistoricalSeedRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    days: int = Field(default=21, ge=7, le=60)
+    days: int = Field(default=60, ge=7, le=90)
     clear_existing_demo: bool = False
+    include_weather_patterns: bool = True
 
 
 class HistoricalSeedResponse(BaseModel):
     days_generated: int
     bookings_inserted: int
+    cycle_logs_inserted: int = 0
     telemetry_inserted: int
+    machines_cycle_counts_synced: bool = True
     skipped_existing: bool = False
+
+
+class MachineCycleLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: PyObjectId
+    machine_id: PyObjectId
+    machine_code: str
+    machine_type: MachineType
+    capacity_kg: int
+    cycle_number: int = Field(ge=1)
+    source: CycleSource
+    timing_mode: CycleTimingMode
+    booking_id: PyObjectId | None = None
+    water_temp: WaterTemperature
+    weather_condition: WeatherCondition
+    is_weekend: bool
+    started_at: UtcDatetime
+    completed_at: UtcDatetime
+    planned_duration_minutes: int
+    actual_duration_seconds: int
+    energy_kwh: UnitDecimal
+    electricity_cost_thb: MoneyDecimal
+    water_cost_thb: MoneyDecimal
+    total_utility_cost_thb: MoneyDecimal
+    revenue_thb: MoneyDecimal
+    gross_margin_thb: MoneyDecimal
+    payment_method: PaymentMethod = PaymentMethod.COIN
+    amount_inserted_thb: MoneyDecimal | None = None
+    change_returned_thb: MoneyDecimal = Decimal("0.00")
+    tariff_applied: TariffApplied
+
+
+class MachineUsageStatsItem(BaseModel):
+    machine_id: PyObjectId
+    machine_code: str
+    machine_type: MachineType
+    capacity_kg: int
+    cycle_count: int
+    logged_cycles: int
+    booking_cycles: int
+    simulator_cycles: int
+    synthetic_cycles: int
+    cold_cycles: int
+    warm_cycles: int
+    hot_cycles: int
+    total_kwh: UnitDecimal
+    total_revenue_thb: MoneyDecimal
+    total_utility_cost_thb: MoneyDecimal
+    total_gross_margin_thb: MoneyDecimal = Decimal("0.00")
+    avg_revenue_per_cycle_thb: MoneyDecimal = Decimal("0.00")
+    maintenance_threshold_cycles: int
+    last_used_at: UtcDatetime | None = None
+
+
+class MachineUsageSummaryOut(BaseModel):
+    generated_at: UtcDatetime
+    total_logged_cycles: int
+    machines: list[MachineUsageStatsItem]
+    recent_logs: list[MachineCycleLogOut]
+
+
+class WeatherDemandImpact(BaseModel):
+    weather_condition: WeatherCondition
+    days_observed: int
+    avg_cycles_per_day: UnitDecimal
+    dryer_share_pct: UnitDecimal
+    avg_daily_revenue_thb: MoneyDecimal
 
 
 class TemperatureBreakdownItem(BaseModel):
@@ -567,9 +725,11 @@ class MaintenanceProjection(BaseModel):
 
 class AnalyticsForecastOut(BaseModel):
     generated_at: UtcDatetime
-    method: str = "baseline_weighted_moving_average"
+    method: str = "baseline_weighted_moving_average_seasonal"
     history_days_used: int
+    total_cycles_analyzed: int = 0
     caveat: str
     next_7_days: list[DailyForecastPoint]
     peak_hours: list[PeakHourSlot]
+    weather_impact: list[WeatherDemandImpact] = Field(default_factory=list)
     maintenance_projections: list[MaintenanceProjection]
