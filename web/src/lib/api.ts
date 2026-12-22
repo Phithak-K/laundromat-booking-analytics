@@ -12,6 +12,7 @@ import type {
   CustomerLoginRequest,
   CustomerRegisterRequest,
   CustomerUserOut,
+  CycleSource,
   ExpireHoldsResponse,
   HealthResponse,
   HistoricalSeedRequest,
@@ -495,4 +496,77 @@ export function seedHistoricalDemo(
       payload ?? { days: 60, clear_existing_demo: false, include_weather_patterns: true }
     ),
   });
+}
+
+export type CsvReportKind = "cycle-logs" | "monthly-summary" | "maintenance-logs";
+
+export async function downloadAnalyticsCsv(
+  kind: CsvReportKind,
+  params?: {
+    days?: number;
+    source?: CycleSource;
+    months?: number;
+    machine_id?: string;
+  }
+): Promise<string> {
+  const query = new URLSearchParams();
+  if (kind === "cycle-logs") {
+    if (params?.days !== undefined) {
+      query.set("days", String(params.days));
+    }
+    if (params?.source) {
+      query.set("source", params.source);
+    }
+  } else if (kind === "monthly-summary") {
+    if (params?.months !== undefined) {
+      query.set("months", String(params.months));
+    }
+  } else if (kind === "maintenance-logs") {
+    if (params?.machine_id) {
+      query.set("machine_id", params.machine_id);
+    }
+  }
+
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  const url = `${getApiBaseUrl()}/api/analytics/export/${kind}.csv${suffix}`;
+  const headers = new Headers({ Accept: "text/csv" });
+  const ownerPasscode = getStoredOwnerPasscode();
+  if (ownerPasscode) {
+    headers.set("X-Owner-Passcode", ownerPasscode);
+  }
+
+  const response = await fetch(url, {
+    method: "GET",
+    headers,
+    cache: "no-store",
+  });
+
+  if (!response.ok) {
+    let detail = response.statusText || "Export failed";
+    try {
+      const errorBody: unknown = await response.json();
+      detail = extractErrorDetail(errorBody, detail);
+    } catch {
+      // Keep status text when error body is not JSON
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const filenameMatch = /filename="([^"]+)"/.exec(disposition);
+  const filename = filenameMatch?.[1] ?? `spinflow-${kind}.csv`;
+
+  const blob = await response.blob();
+  const objectUrl = window.URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => {
+    window.URL.revokeObjectURL(objectUrl);
+  }, 1000);
+
+  return filename;
 }

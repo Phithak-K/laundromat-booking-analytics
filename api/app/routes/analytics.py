@@ -4,20 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db import get_mongo_db
 from app.schemas import (
     AnalyticsForecastOut,
     AnalyticsSummaryOut,
+    CycleSource,
     HistoricalSeedRequest,
     HistoricalSeedResponse,
     MachineUsageSummaryOut,
     TemperatureAnalyticsOut,
 )
 from app.seed import seed_historical_demo_data
-from app.services import analytics_service
+from app.services import analytics_service, export_service
 from app.utils.owner_auth import require_owner_access
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
@@ -85,3 +86,64 @@ async def seed_historical_analytics_demo(
         clear_existing_demo=payload.clear_existing_demo,
         include_weather_patterns=payload.include_weather_patterns,
     )
+
+
+def _csv_response(content: bytes, filename: str) -> Response:
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get(
+    "/export/cycle-logs.csv",
+    dependencies=[Depends(require_owner_access)],
+    summary="Export granular machine_cycle_logs ledger as UTF-8 BOM CSV (Excel Thai ready)",
+)
+async def export_cycle_logs_csv(
+    days: int | None = Query(default=None, ge=1, le=365),
+    source: CycleSource | None = Query(default=None),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> Response:
+    content, filename = await export_service.export_cycle_logs_csv(
+        db,
+        days=days,
+        source=source,
+    )
+    return _csv_response(content, filename)
+
+
+@router.get(
+    "/export/monthly-summary.csv",
+    dependencies=[Depends(require_owner_access)],
+    summary="Export monthly P&L accounting summary (revenue, utility cost, maintenance, net margin) CSV",
+)
+async def export_monthly_summary_csv(
+    months: int = Query(default=12, ge=1, le=36),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> Response:
+    content, filename = await export_service.export_monthly_summary_csv(db, months=months)
+    return _csv_response(content, filename)
+
+
+@router.get(
+    "/export/maintenance-logs.csv",
+    dependencies=[Depends(require_owner_access)],
+    summary="Export machine maintenance & drum-cleaning service history CSV",
+)
+async def export_maintenance_logs_csv(
+    machine_id: str | None = Query(default=None),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> Response:
+    try:
+        content, filename = await export_service.export_maintenance_logs_csv(
+            db,
+            machine_id=machine_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return _csv_response(content, filename)

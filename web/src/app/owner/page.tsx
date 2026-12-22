@@ -9,6 +9,7 @@ import { LiveClockBadge } from "@/components/LiveClockBadge";
 import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
 import { MetricCard } from "@/components/MetricCard";
 import { ShopFloorBay } from "@/components/ShopFloorBay";
+import { ExportReportBar } from "@/components/owner/ExportReportBar";
 import { ForecastSection } from "@/components/owner/ForecastSection";
 import { GracefulTurnoverQueue } from "@/components/owner/GracefulTurnoverQueue";
 import { HoldingQueuePanel } from "@/components/owner/HoldingQueuePanel";
@@ -21,6 +22,7 @@ import { TemperatureMarginChart } from "@/components/owner/TemperatureMarginChar
 import {
   ApiError,
   assignHoldingSlot,
+  downloadAnalyticsCsv,
   getAnalyticsForecast,
   getAnalyticsSummary,
   getMachineUsage,
@@ -38,12 +40,14 @@ import {
   unloadMachine,
   updateStoreSettings,
 } from "@/lib/api";
+import type { CsvReportKind } from "@/lib/api";
 import { formatDateTime, formatDecimal, formatThb } from "@/lib/format";
 import { useLiveUpdates } from "@/lib/useLiveUpdates";
 import type {
   AnalyticsForecastOut,
   AnalyticsSummaryOut,
   BookingOut,
+  CycleSource,
   ElectricityRateMode,
   HoldingSlotOut,
   MachineOut,
@@ -333,6 +337,29 @@ export default function OwnerDashboardPage() {
     }
   }
 
+  async function handleExportCsv(
+    kind: CsvReportKind,
+    options?: { days?: number; source?: CycleSource; months?: number }
+  ) {
+    setBusyKey(`export-${kind}`);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const filename = await downloadAnalyticsCsv(kind, options);
+      setActionMessage(`ดาวน์โหลดรายงานบัญชี ${filename} (UTF-8 BOM สำหรับ Excel) สำเร็จแล้ว`);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to export CSV report";
+      setError(msg);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   async function handleReleaseSlot(slot: HoldingSlotOut, manualOverride: boolean) {
     setBusyKey(slot.slot_code);
     setError(null);
@@ -569,6 +596,11 @@ export default function OwnerDashboardPage() {
                 />
                 <TemperatureMarginChart tempAnalytics={tempAnalytics} />
               </div>
+
+              <ExportReportBar
+                busyKey={busyKey}
+                onExportCsv={(kind, opts) => void handleExportCsv(kind, opts)}
+              />
 
               {machineUsage ? <MachineUsageLedger machineUsage={machineUsage} /> : null}
               {forecast ? (

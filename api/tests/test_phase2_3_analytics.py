@@ -4,16 +4,18 @@ Auto-Cycle telemetry simulation, and NumPy Baseline Statistical Forecast.
 
 from __future__ import annotations
 
+import asyncio
+import csv
 from datetime import datetime, timezone
 from decimal import Decimal
-import asyncio
+import io
 from typing import Any
 
 from bson import ObjectId
 from fastapi import HTTPException
 import pytest
 
-from app.db import CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION
+from app.db import CYCLE_LOGS_COLLECTION, MAINTENANCE_LOGS_COLLECTION, TELEMETRY_COLLECTION
 from app.schemas import (
     AutoCycleRequest,
     BookingCreate,
@@ -24,6 +26,8 @@ from app.schemas import (
     CycleTimingMode,
     ElectricityRateMode,
     MachineStatus,
+    MachineType,
+    MaintenanceType,
     MultiCycleStartRequest,
     MultiCycleStopRequest,
     PaymentMethod,
@@ -34,10 +38,22 @@ from app.schemas import (
     WeatherCondition,
 )
 from app.seed import seed_historical_demo_data
-from app.services import booking_service, pricing_service, settings_service, simulator_service
+from app.services import (
+    booking_service,
+    export_service,
+    pricing_service,
+    settings_service,
+    simulator_service,
+)
 from app.services.analytics_service import compute_weighted_7day_forecast
 from app.services.ws_manager import WebSocketManager
-from app.utils.serializers import decimal128_to_decimal, quantize_money, quantize_unit, utc_now
+from app.utils.serializers import (
+    decimal128_to_decimal,
+    prepare_mongo_doc,
+    quantize_money,
+    quantize_unit,
+    utc_now,
+)
 
 from tests.test_phase1_workflows import _FakeCollection, _FakeCursor, _FakeDb, _FakeRedis, _sample_machine_doc
 
@@ -470,3 +486,136 @@ async def test_booking_paid_start_auto_completes_and_logs_payment_details() -> N
     assert unload_res.machine.status == MachineStatus.AVAILABLE
     assert unload_res.completed_booking_id == booking.id
     assert db.bookings.docs[0]["status"] == BookingStatus.COMPLETED.value
+
+
+@pytest.mark.asyncio
+async def test_csv_exports_utf8_bom_decimal_totals_and_formula_sanitization() -> None:
+    """Verify UTF-8 BOM encoding, exact Decimal totals, monthly P&L join, and CSV formula escape."""
+    machine = _sample_machine_doc()
+    db = _FakeDb(machines=[machine])
+    now = utc_now()
+
+    await db[CYCLE_LOGS_COLLECTION].insert_many(
+        [
+            prepare_mongo_doc(
+                {
+                    "machine_id": machine["_id"],
+                    "machine_code": "W-10A",
+                    "machine_type": MachineType.WASHER.value,
+                    "capacity_kg": 10,
+                    "cycle_number": 1,
+                    "source": CycleSource.BOOKING.value,
+                    "timing_mode": CycleTimingMode.REALTIME.value,
+                    "water_temp": WaterTemperature.HOT.value,
+                    "weather_condition": WeatherCondition.RAINY.value,
+                    "is_weekend": False,
+                    "started_at": now,
+                    "completed_at": now,
+                    "planned_duration_minutes": 30,
+                    "actual_duration_seconds": 1800,
+                    "energy_kwh": Decimal("1.4000"),
+                    "electricity_cost_thb": Decimal("6.30"),
+                    "water_cost_thb": Decimal("1.65"),
+                    "total_utility_cost_thb": Decimal("7.95"),
+                    "revenue_thb": Decimal("60.00"),
+                    "gross_margin_thb": Decimal("52.05"),
+                    "payment_method": PaymentMethod.COIN.value,
+                    "amount_inserted_thb": Decimal("100.00"),
+                    "change_returned_thb": Decimal("40.00"),
+                    "tariff_applied": TariffApplied.FLAT.value,
+                }
+            ),
+            prepare_mongo_doc(
+                {
+                    "machine_id": machine["_id"],
+                    "machine_code": "D-18A",
+                    "machine_type": MachineType.DRYER.value,
+                    "capacity_kg": 18,
+                    "cycle_number": 2,
+                    "source": CycleSource.SIMULATOR.value,
+                    "timing_mode": CycleTimingMode.DEMO.value,
+                    "water_temp": WaterTemperature.HOT.value,
+                    "weather_condition": WeatherCondition.RAINY.value,
+                    "is_weekend": False,
+                    "started_at": now,
+                    "completed_at": now,
+                    "planned_duration_minutes": 40,
+                    "actual_duration_seconds": 10,
+                    "energy_kwh": Decimal("2.4000"),
+                    "electricity_cost_thb": Decimal("10.80"),
+                    "water_cost_thb": Decimal("0.00"),
+                    "total_utility_cost_thb": Decimal("10.80"),
+                    "revenue_thb": Decimal("50.00"),
+                    "gross_margin_thb": Decimal("39.20"),
+                    "payment_method": PaymentMethod.QR_PROMPTPAY.value,
+                    "amount_inserted_thb": Decimal("50.00"),
+                    "change_returned_thb": Decimal("0.00"),
+                    "tariff_applied": TariffApplied.FLAT.value,
+                }
+            ),
+        ]
+    )
+
+    await db[MAINTENANCE_LOGS_COLLECTION].insert_one(
+        prepare_mongo_doc(
+            {
+                "machine_id": machine["_id"],
+                "machine_code": "W-10A",
+                "machine_type": MachineType.WASHER.value,
+                "maintenance_type": MaintenanceType.DRUM_CLEAN.value,
+                "performed_by": "ช่างเอก",
+                "notes": "=CMD('calc') ล้างถังซักเรียบร้อย",
+                "cost_thb": Decimal("20.00"),
+                "cycles_at_maintenance": 100,
+                "cycles_since_previous": 100,
+                "counter_reset": True,
+                "next_threshold_cycles": 200,
+                "performed_at": now,
+            }
+        )
+    )
+
+    # 1) Cycle logs CSV (UTF-8 BOM + exact Decimal TOTAL row)
+    cycle_bytes, cycle_name = await export_service.export_cycle_logs_csv(db)  # type: ignore[arg-type]
+    assert cycle_name.startswith("spinflow-cycle-logs-all-")
+    assert cycle_bytes.startswith(b"\xef\xbb\xbf")
+    cycle_rows = list(csv.reader(io.StringIO(cycle_bytes.decode("utf-8-sig"))))
+    assert len(cycle_rows) == 4  # header + 2 rows + TOTAL
+    total_row = cycle_rows[-1]
+    assert total_row[0] == "TOTAL"
+    assert total_row[14] == "110.00"  # revenue 60 + 50
+    assert total_row[15] == "3.8000"  # kWh 1.4 + 2.4
+    assert total_row[18] == "18.75"   # utility 7.95 + 10.80
+    assert total_row[19] == "91.25"   # gross margin 52.05 + 39.20
+
+    # Source filter returns only BOOKING row
+    book_bytes, _ = await export_service.export_cycle_logs_csv(
+        db,  # type: ignore[arg-type]
+        source=CycleSource.BOOKING,
+    )
+    book_rows = list(csv.reader(io.StringIO(book_bytes.decode("utf-8-sig"))))
+    assert len(book_rows) == 3  # header + 1 BOOKING row + TOTAL
+    assert book_rows[-1][14] == "60.00"
+
+    # 2) Monthly P&L summary CSV joins utility + maintenance cost into net_operating_margin_thb
+    month_bytes, month_name = await export_service.export_monthly_summary_csv(db)  # type: ignore[arg-type]
+    assert month_name.startswith("spinflow-monthly-summary-")
+    assert month_bytes.startswith(b"\xef\xbb\xbf")
+    month_rows = list(csv.reader(io.StringIO(month_bytes.decode("utf-8-sig"))))
+    assert len(month_rows) == 3  # header + 1 month + TOTAL
+    m_total = month_rows[-1]
+    assert m_total[0] == "TOTAL"
+    assert m_total[11] == "110.00"  # gross_revenue_thb
+    assert m_total[15] == "91.25"   # gross_margin_thb
+    assert m_total[17] == "20.00"   # maintenance_cost_thb
+    assert m_total[18] == "71.25"   # net_operating_margin_thb (91.25 - 20.00)
+
+    # 3) Maintenance logs CSV neutralizes leading '=' formula injection and preserves Thai text
+    maint_bytes, maint_name = await export_service.export_maintenance_logs_csv(db)  # type: ignore[arg-type]
+    assert maint_name.startswith("spinflow-maintenance-logs-")
+    assert maint_bytes.startswith(b"\xef\xbb\xbf")
+    maint_rows = list(csv.reader(io.StringIO(maint_bytes.decode("utf-8-sig"))))
+    assert len(maint_rows) == 3  # header + 1 log + TOTAL
+    assert maint_rows[1][4] == "ช่างเอก"
+    assert maint_rows[1][10] == "'=CMD('calc') ล้างถังซักเรียบร้อย"
+    assert maint_rows[-1][9] == "20.00"
