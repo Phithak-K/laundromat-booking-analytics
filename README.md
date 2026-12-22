@@ -2,7 +2,7 @@
 
 ระบบเว็บจัดการร้านสะดวกซักอัจฉริยะ (Smart Laundromat) ที่รวม **การจองคิวล็อกเวลา 5 นาที**, **ระบบคืนเครื่องแบบ Graceful Turnover (`BASKET` / `LOCKER`)**, **ตัวจำลองเครื่องซัก IoT (Auto-Cycle Telemetry Simulator)** และ **แดชบอร์ดวิเคราะห์ต้นทุนและพยากรณ์เชิงสถิติด้วย NoSQL** — พัฒนาด้วย **MongoDB 8 (Single-Node Replica Set + Time-Series + `$jsonSchema`)**, **Redis 7**, **FastAPI + PyMongo Native Async (`AsyncMongoClient`)** และ **Next.js (App Router + Strict TypeScript + Tailwind CSS)**
 
-> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม **จองเวลาล่วงหน้าแยกเวลารับผ้า (`IMMEDIATE` / `SCHEDULED` + `wash_start_at` / `wash_end_at` / `pickup_scheduled_at` + กันช่วงเวลาซ้อนทับด้วย Redis Mutex + MongoDB Transaction + `idx_bookings_machine_schedule`)**, **Maintenance Reset & ประวัติซ่อมบำรุง (`maintenance_logs` + Multi-Document Transaction รีเซ็ต `cycles_since_maintenance` โดยคงยอดสะสม `cycle_count` ตลอดอายุเครื่อง)**, **Export รายงานบัญชี CSV (`cycle-logs.csv`, `monthly-summary.csv`, `maintenance-logs.csv` แบบ UTF-8 BOM สำหรับ Excel ภาษาไทย + ป้องกัน CSV Formula Injection)**, **Customer Login (MongoDB `users` + Redis Session Revocation)** + **แจ้งเตือนอีเมลอัตโนมัติ (SMTP — `SpinFlow Smart Laundromat`)**, **Live OpenWeatherMap API + Redis 15-min Cache**, Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), **Owner Passcode Guard (`X-Owner-Passcode`)**, ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 29 unit/workflow tests ผ่านครบ)
+> **สถานะปัจจุบัน (Phase 1–3 Complete):** ระบบรันใช้งานได้ครบวงจรด้วย Docker Compose พร้อม **จองเวลาล่วงหน้าแยกเวลารับผ้า (`IMMEDIATE` / `SCHEDULED` + `wash_start_at` / `wash_end_at` / `pickup_scheduled_at` + กันช่วงเวลาซ้อนทับด้วย Redis Mutex + MongoDB Transaction + `idx_bookings_machine_schedule`)**, **Maintenance Reset & ประวัติซ่อมบำรุง (`maintenance_logs` + Multi-Document Transaction รีเซ็ต `cycles_since_maintenance` โดยคงยอดสะสม `cycle_count` ตลอดอายุเครื่อง)**, **Export รายงานบัญชี CSV (`cycle-logs.csv`, `monthly-summary.csv`, `maintenance-logs.csv` แบบ UTF-8 BOM สำหรับ Excel ภาษาไทย + ป้องกัน CSV Formula Injection)**, **Audit Trail (`audit_logs` บันทึกอัตโนมัติสำหรับ Manual Override ปลดล็อกตู้ LOCKER, การเปลี่ยนค่าไฟ `FLAT`/`TOU`, ซ่อมบำรุง และแก้ไขเครื่อง)**, **Customer Login (MongoDB `users` + Redis Session Revocation)** + **แจ้งเตือนอีเมลอัตโนมัติ (SMTP — `SpinFlow Smart Laundromat`)**, **Live OpenWeatherMap API + Redis 15-min Cache**, Atomic Booking Lock + Redis TTL 5 นาที, Multi-Document ACID Transactions สำหรับ `holding_slots` (`BASKET` / `LOCKER` + PBKDF2 PIN), อัตราค่าไฟ/น้ำแบบ 2-Tier (`FLAT` / `TOU`), MongoDB Change Streams ผ่าน WebSocket `/ws/live`, **Concurrent Multi-Machine Simulator** รองรับทั้ง **โหมดเดโม่เร็ว (~10 วิ)** และ **โหมดเวลาจริง (1–120 นาที ตรงกับนาฬิกาไทย ICT)** พร้อม **ช่องหยอดเหรียญ/ธนบัตร & QR PromptPay จริง (คำนวณเงินทอน `Decimal128`)** และ **ปุ่มเปิดประตูเอาผ้าออกรายตู้ (`POST /api/machines/{id}/unload`)**, **Immutable Cycle Ledger (`machine_cycle_logs`)** บันทึกรอบใช้งานสะสมและกำไรสุทธิต่อเครื่อง, ตัวสร้างข้อมูลพยากรณ์ย้อนหลัง **30/60/90 วัน** (รวมผลกระทบสภาพอากาศ `SUNNY`/`CLOUDY`/`RAINY`), **Owner Passcode Guard (`X-Owner-Passcode`)**, ผังร้านแยกโซนซัก/อบพร้อมถังซัก SVG เบาสบาย (`prefers-reduced-motion`), `$facet` Aggregation Pipelines และ Baseline Statistical Forecast (Seasonal WMA ± 1 SD) ด้วย NumPy (มี 30 unit/workflow tests ผ่านครบ)
 
 ---
 
@@ -176,6 +176,18 @@ erDiagram
         datetime performed_at
     }
 
+    AUDIT_LOGS {
+        ObjectId _id PK
+        string action "LOCKER_MANUAL_OVERRIDE | TARIFF_SETTINGS_UPDATED | MAINTENANCE_RECORDED | MACHINE_UPDATED"
+        string severity "INFO | MEDIUM | HIGH"
+        string actor
+        string target_type
+        string target_id
+        string summary
+        object changes "Before/After field diff"
+        datetime created_at
+    }
+
     MACHINE_TELEMETRY {
         datetime timestamp "timeField (30d TTL)"
         object meta "metaField: machine_id, machine_code, machine_type"
@@ -305,9 +317,10 @@ npm run dev
 - **Baseline Statistical Forecast (`GET /api/analytics/forecast`) & `$facet` Summary (`GET /api/analytics/summary`):**
   - ใช้ MongoDB **`$facet`** ใน `/api/analytics/summary` สรุป KPI รายได้ ต้นทุนน้ำ-ไฟจริง และ Graceful Turnover ภายในคิวรีเดียว
   - ใช้ MongoDB Aggregation (`$dateToString`, `$dayOfWeek`, `$hour`, `$group`) บน `machine_cycle_logs` (ย้อนหลังสูงสุด 90 วัน) ร่วมกับ **NumPy** ใน `/api/analytics/forecast` คำนวณ **Weighted Moving Average + Day-of-Week Seasonality ± 1 SD** 7 วันข้างหน้า, ช่วงเวลาพีค `(day_of_week, hour)`, **ผลกระทบสภาพอากาศ (`SUNNY`/`CLOUDY`/`RAINY`) ต่อยอดเครื่องอบผ้า** และคาดการณ์จำนวนวันที่เหลือก่อนถึงรอบบำรุงรักษาจาก `cycle_count`
-- **Database-Level `$jsonSchema` Validation, Atomic `cycle_count` & Maintenance Reset (`maintenance_logs`):**
-  - คอลเลกชันเอกสารหลักครบทั้ง 7 ตัว (`machines`, `bookings`, `holding_slots`, `store_settings`, `machine_cycle_logs`, `users`, `maintenance_logs`) ถูกกำหนด `$jsonSchema` validator ระดับ MongoDB ใน [db.py](api/app/db.py) (`validationLevel: "moderate"`, `validationAction: "error"`) ควบคู่กับ Pydantic v2
+- **Database-Level `$jsonSchema` Validation, Atomic `cycle_count`, Maintenance Reset (`maintenance_logs`) & Audit Trail (`audit_logs`):**
+  - คอลเลกชันเอกสารหลักครบทั้ง 8 ตัว (`machines`, `bookings`, `holding_slots`, `store_settings`, `machine_cycle_logs`, `users`, `maintenance_logs`, `audit_logs`) ถูกกำหนด `$jsonSchema` validator ระดับ MongoDB ใน [db.py](api/app/db.py) (`validationLevel: "moderate"`, `validationAction: "error"`) ควบคู่กับ Pydantic v2
   - เมื่อเจ้าของร้านบันทึกการล้างถังหรือซ่อมบำรุง (`POST /api/machines/{id}/maintenance`, ดูประวัติผ่าน `GET /api/machines/maintenance-logs`) ระบบจะรัน **MongoDB Multi-Document Transaction** เพื่อบันทึกเอกสารลง `maintenance_logs` (ค่าใช้จ่ายเป็น `Decimal128`) และอัปเดต `last_maintained_cycle_count = cycle_count` ทำให้ตัวนับรอบดูแลรักษา (`cycles_since_maintenance`) และตัวพยากรณ์วันครบซ่อมรีเซ็ตกลับเป็น 0 โดยไม่สูญเสียยอดสะสมตลอดอายุการใช้งาน (`cycle_count`)
+  - การกระทำสำคัญฝั่งเจ้าของร้าน (`LOCKER_MANUAL_OVERRIDE` ระดับ `HIGH`, `TARIFF_SETTINGS_UPDATED` ระดับ `MEDIUM`, `MAINTENANCE_RECORDED` ระดับ `INFO`, `MACHINE_UPDATED` ระดับ `MEDIUM`) จะถูกบันทึกลงคอลเลกชัน `audit_logs` พร้อม Before/After diff และเรียกดูย้อนหลังได้ผ่าน `GET /api/analytics/audit-logs` บนหน้า `/owner`
 - **Customer Auth, SMTP Email Notifications & Live OpenWeatherMap + Redis Cache:**
   - ลูกค้าต้องสมัคร/เข้าสู่ระบบบน `/book` (`POST /api/auth/register`, `POST /api/auth/login` เก็บ PBKDF2 password hash ใน `users` + เพิกถอน token ผ่าน Redis `auth:revoked:{jti}`) ก่อนจองคิว (`POST /api/bookings` บังคับ Bearer token) เพื่อให้ระบบส่งอีเมลแจ้งเตือนอัตโนมัติในนาม **SpinFlow Smart Laundromat** ทุกสถานะสำคัญ (`RESERVED`, `RUNNING`, `WASH_COMPLETED`, `MOVED_TO_HOLDING` พร้อมรหัส PIN ล็อกเกอร์ 4 หลัก, และ `COMPLETED`)
   - ดึงสภาพอากาศจริงจาก **OpenWeatherMap API** (`GET /api/weather/current`) พร้อมแคชลง **Redis TTL 15 นาที** (`weather:current:{lat}:{lon}`) เพื่อนำแท็กอากาศจริง (`SUNNY`/`CLOUDY`/`RAINY`) ไปบันทึกลง `machine_cycle_logs` สำหรับการพยากรณ์โดยอัตโนมัติ (กำหนดค่าผ่าน `.env` ที่ gitignore ไว้ทั้งหมด)

@@ -61,6 +61,14 @@ export type MaintenanceType =
   | "REPAIR"
   | "INSPECTION";
 
+export type AuditAction =
+  | "LOCKER_MANUAL_OVERRIDE"
+  | "TARIFF_SETTINGS_UPDATED"
+  | "MAINTENANCE_RECORDED"
+  | "MACHINE_UPDATED";
+
+export type AuditSeverity = "INFO" | "MEDIUM" | "HIGH";
+
 export interface MongoHealthStatus {
   connected: boolean;
   replica_set: string | null;
@@ -225,6 +233,18 @@ export interface MaintenanceLogOut {
 export interface MaintenanceRecordResponse {
   machine: MachineOut;
   log: MaintenanceLogOut;
+}
+
+export interface AuditLogOut {
+  id: ObjectIdString;
+  action: AuditAction;
+  severity: AuditSeverity;
+  actor: string;
+  target_type: string;
+  target_id: string;
+  summary: string;
+  changes: Record<string, unknown>;
+  created_at: IsoDateString;
 }
 
 export interface MachineCreate {

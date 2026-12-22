@@ -23,6 +23,8 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
 from app.schemas import (
+    AuditAction,
+    AuditSeverity,
     BookingStatus,
     HoldingSlotAssignRequest,
     HoldingSlotAssignResponse,
@@ -34,7 +36,7 @@ from app.schemas import (
     HoldingSlotType,
     MachineStatus,
 )
-from app.services import email_service
+from app.services import audit_service, email_service
 from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
 from app.utils.serializers import (
     decimal128_to_decimal,
@@ -329,6 +331,33 @@ async def release_holding_slot(
                     session=session,
                 )
                 completed_booking_id = object_id_to_str(linked_booking_oid)
+
+            if payload.manual_override:
+                booking_code_txt = (
+                    str(completed_booking_doc.get("booking_code"))
+                    if completed_booking_doc is not None
+                    else "—"
+                )
+                alias_txt = str(slot_doc.get("customer_alias") or "ลูกค้า")
+                await audit_service.record_audit_log(
+                    db,
+                    action=AuditAction.LOCKER_MANUAL_OVERRIDE,
+                    severity=AuditSeverity.HIGH,
+                    actor="OWNER",
+                    target_type="holding_slot",
+                    target_id=slot_code,
+                    summary=(
+                        f"ปลดล็อกช่อง {slot_code} ({slot_type.value}) ด้วย Manual Override แทน PIN "
+                        f"— ตั๋ว {booking_code_txt} ({alias_txt})"
+                    ),
+                    changes={
+                        "slot_type": slot_type.value,
+                        "booking_code": booking_code_txt,
+                        "customer_alias": alias_txt,
+                        "manual_override": True,
+                    },
+                    session=session,
+                )
 
     if completed_booking_doc is not None:
         total_raw = (completed_booking_doc.get("pricing_snapshot") or {}).get("total_thb")

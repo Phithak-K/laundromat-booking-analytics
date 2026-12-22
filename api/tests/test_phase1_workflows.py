@@ -16,6 +16,7 @@ from pydantic import ValidationError
 import pytest
 
 from app.db import (
+    AUDIT_LOGS_COLLECTION,
     COLLECTION_JSON_SCHEMAS,
     CYCLE_LOGS_COLLECTION,
     MAINTENANCE_LOGS_COLLECTION,
@@ -23,10 +24,13 @@ from app.db import (
     USERS_COLLECTION,
 )
 from app.schemas import (
+    AuditAction,
+    AuditSeverity,
     BookingCreate,
     BookingMode,
     BookingStatus,
     BookingTransitionRequest,
+    ElectricityRateMode,
     HoldingSlotAssignRequest,
     HoldingSlotReleaseRequest,
     HoldingSlotStatus,
@@ -35,9 +39,10 @@ from app.schemas import (
     MachineType,
     MaintenanceRecordCreate,
     MaintenanceType,
+    StoreSettingsUpdate,
     WaterTemperature,
 )
-from app.services import booking_service, holding_service, maintenance_service, settings_service
+from app.services import audit_service, booking_service, holding_service, maintenance_service, settings_service
 from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
 from app.utils.serializers import prepare_mongo_doc, utc_now
 
@@ -253,11 +258,13 @@ class _FakeDb:
         self.machine_cycle_logs = _FakeCollection([])
         self.users = _FakeCollection([])
         self.maintenance_logs = _FakeCollection([])
+        self.audit_logs = _FakeCollection([])
         self._collections: dict[str, _FakeCollection] = {
             TELEMETRY_COLLECTION: _FakeCollection([]),
             CYCLE_LOGS_COLLECTION: self.machine_cycle_logs,
             USERS_COLLECTION: self.users,
             MAINTENANCE_LOGS_COLLECTION: self.maintenance_logs,
+            AUDIT_LOGS_COLLECTION: self.audit_logs,
         }
 
     def __getitem__(self, name: str) -> _FakeCollection:
@@ -333,8 +340,10 @@ def test_json_schema_validators_cover_core_collections() -> None:
         "machine_cycle_logs",
         "users",
         "maintenance_logs",
+        "audit_logs",
     }
     assert COLLECTION_JSON_SCHEMAS["maintenance_logs"]["properties"]["cost_thb"]["bsonType"] == "decimal"
+    assert "LOCKER_MANUAL_OVERRIDE" in COLLECTION_JSON_SCHEMAS["audit_logs"]["properties"]["action"]["enum"]
     assert COLLECTION_JSON_SCHEMAS["machines"]["properties"]["cycle_count"]["bsonType"] == "int"
     assert (
         COLLECTION_JSON_SCHEMAS["machines"]["properties"]["pricing"]["properties"]["base_price_thb"][
@@ -775,6 +784,100 @@ async def test_maintenance_reset_preserves_lifetime_cycles_and_logs_history() ->
     assert logs[0].maintenance_type == MaintenanceType.BELT_CHECK
     assert logs[1].maintenance_type == MaintenanceType.DRUM_CLEAN
 
+
+@pytest.mark.asyncio
+async def test_audit_trail_captures_manual_override_tariff_change_and_maintenance() -> None:
+    """Verify Audit Trail records tariff mode changes, locker manual overrides, and maintenance logs."""
+    machine = _sample_machine_doc()
+    machine_id = str(machine["_id"])
+    locker = prepare_mongo_doc(
+        holding_service.build_holding_slot_doc(
+            slot_code="L-01",
+            zone="Smart Locker",
+            slot_type=HoldingSlotType.LOCKER,
+        )
+    )
+    locker["_id"] = ObjectId()
+    db = _FakeDb(machines=[machine], holding_slots=[locker])
+    redis_fake = _FakeRedis()
+
+    # 1) Tariff change FLAT -> TOU records TARIFF_SETTINGS_UPDATED (MEDIUM) with diff
+    await settings_service.update_store_settings(
+        db,  # type: ignore[arg-type]
+        StoreSettingsUpdate(
+            electricity_rate_mode=ElectricityRateMode.TOU,
+            flat_rate_per_kwh_thb=Decimal("4.8000"),
+        ),
+    )
+    # Re-saving identical values must NOT emit a duplicate audit record
+    await settings_service.update_store_settings(
+        db,  # type: ignore[arg-type]
+        StoreSettingsUpdate(
+            electricity_rate_mode=ElectricityRateMode.TOU,
+            flat_rate_per_kwh_thb=Decimal("4.8000"),
+        ),
+    )
+    tariff_logs = await audit_service.list_audit_logs(
+        db,  # type: ignore[arg-type]
+        action=AuditAction.TARIFF_SETTINGS_UPDATED,
+    )
+    assert len(tariff_logs) == 1
+    assert tariff_logs[0].severity == AuditSeverity.MEDIUM
+    assert tariff_logs[0].changes["electricity_rate_mode"] == "FLAT -> TOU"
+    assert tariff_logs[0].changes["flat_rate_per_kwh_thb"] == "4.5000 -> 4.8000"
+
+    # 2) Move a completed wash to LOCKER, then unlock with owner manual_override=True -> HIGH severity audit
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Mint", water_temp=WaterTemperature.COLD),
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED)  # type: ignore[arg-type]
+    )
+    await holding_service.assign_booking_to_holding_slot(
+        db,  # type: ignore[arg-type]
+        HoldingSlotAssignRequest(booking_id=booking.id, slot_code="L-01"),
+    )
+    release_res = await holding_service.release_holding_slot(
+        db,  # type: ignore[arg-type]
+        "L-01",
+        HoldingSlotReleaseRequest(manual_override=True),
+    )
+    assert release_res.released_via_override is True
+
+    override_logs = await audit_service.list_audit_logs(
+        db,  # type: ignore[arg-type]
+        action=AuditAction.LOCKER_MANUAL_OVERRIDE,
+    )
+    assert len(override_logs) == 1
+    assert override_logs[0].severity == AuditSeverity.HIGH
+    assert override_logs[0].target_id == "L-01"
+    assert override_logs[0].changes["manual_override"] is True
+
+    # 3) Recording maintenance also appends a MAINTENANCE_RECORDED (INFO) entry inside the same transaction
+    await maintenance_service.record_machine_maintenance(
+        db,  # type: ignore[arg-type]
+        machine_id,
+        MaintenanceRecordCreate(
+            maintenance_type=MaintenanceType.DRUM_CLEAN,
+            performed_by="เจ้าของร้าน",
+            cost_thb=Decimal("100.00"),
+        ),
+    )
+
+    all_logs = await audit_service.list_audit_logs(db)  # type: ignore[arg-type]
+    assert len(all_logs) == 3
+    assert all_logs[0].action == AuditAction.MAINTENANCE_RECORDED
+    assert all_logs[1].action == AuditAction.LOCKER_MANUAL_OVERRIDE
+    assert all_logs[2].action == AuditAction.TARIFF_SETTINGS_UPDATED
+
     # Cancelling a different future SCHEDULED booking must NOT release the claimed machine
     await booking_service.transition_booking_status(
         db,  # type: ignore[arg-type]
@@ -863,3 +966,97 @@ async def test_maintenance_reset_preserves_lifetime_cycles_and_logs_history() ->
     assert len(logs) == 2
     assert logs[0].maintenance_type == MaintenanceType.BELT_CHECK
     assert logs[1].maintenance_type == MaintenanceType.DRUM_CLEAN
+
+
+@pytest.mark.asyncio
+async def test_audit_trail_captures_manual_override_tariff_change_and_maintenance() -> None:
+    """Verify Audit Trail records tariff mode changes, locker manual overrides, and maintenance logs."""
+    machine = _sample_machine_doc()
+    machine_id = str(machine["_id"])
+    locker = prepare_mongo_doc(
+        holding_service.build_holding_slot_doc(
+            slot_code="L-01",
+            zone="Smart Locker",
+            slot_type=HoldingSlotType.LOCKER,
+        )
+    )
+    locker["_id"] = ObjectId()
+    db = _FakeDb(machines=[machine], holding_slots=[locker])
+    redis_fake = _FakeRedis()
+
+    # 1) Tariff change FLAT -> TOU records TARIFF_SETTINGS_UPDATED (MEDIUM) with diff
+    await settings_service.update_store_settings(
+        db,  # type: ignore[arg-type]
+        StoreSettingsUpdate(
+            electricity_rate_mode=ElectricityRateMode.TOU,
+            flat_rate_per_kwh_thb=Decimal("4.8000"),
+        ),
+    )
+    # Re-saving identical values must NOT emit a duplicate audit record
+    await settings_service.update_store_settings(
+        db,  # type: ignore[arg-type]
+        StoreSettingsUpdate(
+            electricity_rate_mode=ElectricityRateMode.TOU,
+            flat_rate_per_kwh_thb=Decimal("4.8000"),
+        ),
+    )
+    tariff_logs = await audit_service.list_audit_logs(
+        db,  # type: ignore[arg-type]
+        action=AuditAction.TARIFF_SETTINGS_UPDATED,
+    )
+    assert len(tariff_logs) == 1
+    assert tariff_logs[0].severity == AuditSeverity.MEDIUM
+    assert tariff_logs[0].changes["electricity_rate_mode"] == "FLAT -> TOU"
+    assert tariff_logs[0].changes["flat_rate_per_kwh_thb"] == "4.5000 -> 4.8000"
+
+    # 2) Move a completed wash to LOCKER, then unlock with owner manual_override=True -> HIGH severity audit
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Mint", water_temp=WaterTemperature.COLD),
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED)  # type: ignore[arg-type]
+    )
+    await holding_service.assign_booking_to_holding_slot(
+        db,  # type: ignore[arg-type]
+        HoldingSlotAssignRequest(booking_id=booking.id, slot_code="L-01"),
+    )
+    release_res = await holding_service.release_holding_slot(
+        db,  # type: ignore[arg-type]
+        "L-01",
+        HoldingSlotReleaseRequest(manual_override=True),
+    )
+    assert release_res.released_via_override is True
+
+    override_logs = await audit_service.list_audit_logs(
+        db,  # type: ignore[arg-type]
+        action=AuditAction.LOCKER_MANUAL_OVERRIDE,
+    )
+    assert len(override_logs) == 1
+    assert override_logs[0].severity == AuditSeverity.HIGH
+    assert override_logs[0].target_id == "L-01"
+    assert override_logs[0].changes["manual_override"] is True
+
+    # 3) Recording maintenance also appends a MAINTENANCE_RECORDED (INFO) entry inside the same transaction
+    await maintenance_service.record_machine_maintenance(
+        db,  # type: ignore[arg-type]
+        machine_id,
+        MaintenanceRecordCreate(
+            maintenance_type=MaintenanceType.DRUM_CLEAN,
+            performed_by="เจ้าของร้าน",
+            cost_thb=Decimal("100.00"),
+        ),
+    )
+
+    all_logs = await audit_service.list_audit_logs(db)  # type: ignore[arg-type]
+    assert len(all_logs) == 3
+    assert all_logs[0].action == AuditAction.MAINTENANCE_RECORDED
+    assert all_logs[1].action == AuditAction.LOCKER_MANUAL_OVERRIDE
+    assert all_logs[2].action == AuditAction.TARIFF_SETTINGS_UPDATED

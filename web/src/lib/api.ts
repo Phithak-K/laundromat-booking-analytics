@@ -2,6 +2,8 @@ import type {
   ActiveCycleInfo,
   AnalyticsForecastOut,
   AnalyticsSummaryOut,
+  AuditAction,
+  AuditLogOut,
   AutoCycleRequest,
   AutoCycleResponse,
   BookingCreate,
@@ -485,6 +487,21 @@ export function getAnalyticsForecast(historyDays = 90): Promise<AnalyticsForecas
   return requestJson<AnalyticsForecastOut>(
     `/api/analytics/forecast?history_days=${encodeURIComponent(String(historyDays))}`
   );
+}
+
+export function listAuditLogs(params?: {
+  action?: AuditAction;
+  limit?: number;
+}): Promise<AuditLogOut[]> {
+  const query = new URLSearchParams();
+  if (params?.action) {
+    query.set("action", params.action);
+  }
+  if (params?.limit !== undefined) {
+    query.set("limit", String(params.limit));
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return requestJson<AuditLogOut[]>(`/api/analytics/audit-logs${suffix}`);
 }
 
 export function seedHistoricalDemo(

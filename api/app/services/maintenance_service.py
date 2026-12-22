@@ -16,12 +16,15 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db import MAINTENANCE_LOGS_COLLECTION
 from app.schemas import (
+    AuditAction,
+    AuditSeverity,
     MachineOut,
     MachineStatus,
     MaintenanceLogOut,
     MaintenanceRecordCreate,
     MaintenanceRecordResponse,
 )
+from app.services import audit_service
 from app.utils.serializers import (
     prepare_mongo_doc,
     quantize_money,
@@ -112,6 +115,28 @@ async def record_machine_maintenance(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Machine not found during maintenance update.",
                 )
+
+            await audit_service.record_audit_log(
+                db,
+                action=AuditAction.MAINTENANCE_RECORDED,
+                severity=AuditSeverity.INFO,
+                actor=payload.performed_by.strip() or "OWNER",
+                target_type="machine",
+                target_id=str(machine_doc["code"]),
+                summary=(
+                    f"บันทึกซ่อมบำรุง {machine_doc['code']} ({payload.maintenance_type.value}) "
+                    f"ที่รอบสะสม #{lifetime_cycles}"
+                    + (" · รีเซ็ตตัวนับรอบดูแลรักษาแล้ว" if payload.reset_cycle_counter else "")
+                ),
+                changes={
+                    "maintenance_type": payload.maintenance_type.value,
+                    "cost_thb": f"{quantize_money(payload.cost_thb):.2f}",
+                    "cycles_at_maintenance": lifetime_cycles,
+                    "counter_reset": payload.reset_cycle_counter,
+                    "status_after": str(updated_machine.get("status", current_status)),
+                },
+                session=session,
+            )
 
     return MaintenanceRecordResponse(
         machine=MachineOut.model_validate(serialize_mongo_doc(updated_machine)),

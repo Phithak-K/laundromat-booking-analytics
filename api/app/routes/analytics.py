@@ -11,6 +11,8 @@ from app.db import get_mongo_db
 from app.schemas import (
     AnalyticsForecastOut,
     AnalyticsSummaryOut,
+    AuditAction,
+    AuditLogOut,
     CycleSource,
     HistoricalSeedRequest,
     HistoricalSeedResponse,
@@ -18,7 +20,7 @@ from app.schemas import (
     TemperatureAnalyticsOut,
 )
 from app.seed import seed_historical_demo_data
-from app.services import analytics_service, export_service
+from app.services import analytics_service, audit_service, export_service
 from app.utils.owner_auth import require_owner_access
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
@@ -97,6 +99,19 @@ def _csv_response(content: bytes, filename: str) -> Response:
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.get(
+    "/audit-logs",
+    response_model=list[AuditLogOut],
+    summary="List recent immutable owner Audit Trail events (manual overrides, tariff & maintenance changes)",
+)
+async def get_audit_logs(
+    action: AuditAction | None = Query(default=None),
+    limit: int = Query(default=40, ge=1, le=200),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> list[AuditLogOut]:
+    return await audit_service.list_audit_logs(db, action=action, limit=limit)
 
 
 @router.get(

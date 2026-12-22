@@ -15,11 +15,14 @@ from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.schemas import (
+    AuditAction,
+    AuditSeverity,
     ElectricityRateMode,
     StoreSettingsOut,
     StoreSettingsUpdate,
     TariffApplied,
 )
+from app.services import audit_service
 from app.utils.serializers import ensure_utc, prepare_mongo_doc, serialize_mongo_doc, utc_now
 
 SETTINGS_DOC_ID = "default"
@@ -75,8 +78,8 @@ async def update_store_settings(
     payload: StoreSettingsUpdate,
 ) -> StoreSettingsOut:
     """Partially update store utility tariff settings (`FLAT`/`TOU` & water rate)."""
-    # Ensure baseline doc exists first
-    await get_store_settings(db)
+    # Ensure baseline doc exists first and capture before-state for Audit Trail
+    before = await get_store_settings(db)
 
     updates: dict[str, Any] = {}
     if payload.electricity_rate_mode is not None:
@@ -98,6 +101,51 @@ async def update_store_settings(
         {"$set": prepare_mongo_doc(updates)},
         return_document=ReturnDocument.AFTER,
     )
-    if updated_doc is None:
-        return await get_store_settings(db)
-    return StoreSettingsOut.model_validate(serialize_mongo_doc(updated_doc))
+    after = (
+        StoreSettingsOut.model_validate(serialize_mongo_doc(updated_doc))
+        if updated_doc is not None
+        else await get_store_settings(db)
+    )
+
+    diff: dict[str, str] = {}
+    if before.electricity_rate_mode != after.electricity_rate_mode:
+        diff["electricity_rate_mode"] = (
+            f"{before.electricity_rate_mode.value} -> {after.electricity_rate_mode.value}"
+        )
+    if before.flat_rate_per_kwh_thb != after.flat_rate_per_kwh_thb:
+        diff["flat_rate_per_kwh_thb"] = (
+            f"{before.flat_rate_per_kwh_thb:.4f} -> {after.flat_rate_per_kwh_thb:.4f}"
+        )
+    if before.tou_on_peak_rate_per_kwh_thb != after.tou_on_peak_rate_per_kwh_thb:
+        diff["tou_on_peak_rate_per_kwh_thb"] = (
+            f"{before.tou_on_peak_rate_per_kwh_thb:.4f} -> {after.tou_on_peak_rate_per_kwh_thb:.4f}"
+        )
+    if before.tou_off_peak_rate_per_kwh_thb != after.tou_off_peak_rate_per_kwh_thb:
+        diff["tou_off_peak_rate_per_kwh_thb"] = (
+            f"{before.tou_off_peak_rate_per_kwh_thb:.4f} -> {after.tou_off_peak_rate_per_kwh_thb:.4f}"
+        )
+    if before.water_rate_per_m3_thb != after.water_rate_per_m3_thb:
+        diff["water_rate_per_m3_thb"] = (
+            f"{before.water_rate_per_m3_thb:.4f} -> {after.water_rate_per_m3_thb:.4f}"
+        )
+    if before.holding_grace_period_minutes != after.holding_grace_period_minutes:
+        diff["holding_grace_period_minutes"] = (
+            f"{before.holding_grace_period_minutes} -> {after.holding_grace_period_minutes}"
+        )
+
+    if diff:
+        await audit_service.record_audit_log(
+            db,
+            action=AuditAction.TARIFF_SETTINGS_UPDATED,
+            severity=AuditSeverity.MEDIUM,
+            actor="OWNER",
+            target_type="store_settings",
+            target_id=SETTINGS_DOC_ID,
+            summary=(
+                f"อัปเดตอัตราค่าไฟ/ค่าน้ำ (โหมด {after.electricity_rate_mode.value} · "
+                f"เปลี่ยนแปลง {len(diff)} รายการ)"
+            ),
+            changes=diff,
+        )
+
+    return after

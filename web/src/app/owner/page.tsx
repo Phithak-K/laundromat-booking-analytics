@@ -9,6 +9,7 @@ import { LiveClockBadge } from "@/components/LiveClockBadge";
 import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
 import { MetricCard } from "@/components/MetricCard";
 import { ShopFloorBay } from "@/components/ShopFloorBay";
+import { AuditTrailPanel } from "@/components/owner/AuditTrailPanel";
 import { ExportReportBar } from "@/components/owner/ExportReportBar";
 import { ForecastSection } from "@/components/owner/ForecastSection";
 import { GracefulTurnoverQueue } from "@/components/owner/GracefulTurnoverQueue";
@@ -29,6 +30,7 @@ import {
   getOwnerAuthStatus,
   getRevenueByTemperature,
   getStoreSettings,
+  listAuditLogs,
   listBookings,
   listHoldingSlots,
   listMachines,
@@ -46,6 +48,7 @@ import { useLiveUpdates } from "@/lib/useLiveUpdates";
 import type {
   AnalyticsForecastOut,
   AnalyticsSummaryOut,
+  AuditLogOut,
   BookingOut,
   CycleSource,
   ElectricityRateMode,
@@ -77,6 +80,7 @@ export default function OwnerDashboardPage() {
   const [seedDays, setSeedDays] = useState<number>(60);
   const [machines, setMachines] = useState<MachineOut[]>([]);
   const [maintenanceLogs, setMaintenanceLogs] = useState<MaintenanceLogOut[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogOut[]>([]);
   const [selectedMaintenanceMachineId, setSelectedMaintenanceMachineId] = useState<string>("");
   const [liveTelemetryByMachine, setLiveTelemetryByMachine] = useState<
     Record<string, TelemetryRecordOut>
@@ -115,6 +119,7 @@ export default function OwnerDashboardPage() {
         slotsRes,
         washDoneRes,
         maintenanceLogsRes,
+        auditLogsRes,
       ] = await Promise.all([
         getAnalyticsSummary(),
         getRevenueByTemperature(),
@@ -126,6 +131,7 @@ export default function OwnerDashboardPage() {
         listHoldingSlots(),
         listBookings({ status: "WASH_COMPLETED", limit: 20 }),
         listMaintenanceLogs({ limit: 30 }),
+        listAuditLogs({ limit: 40 }),
       ]);
       setSummary(summaryRes);
       setTempAnalytics(tempRes);
@@ -147,6 +153,7 @@ export default function OwnerDashboardPage() {
       setHoldingSlots(slotsRes);
       setCompletedBookings(washDoneRes);
       setMaintenanceLogs(maintenanceLogsRes);
+      setAuditLogs(auditLogsRes);
     } catch (err: unknown) {
       const msg =
         err instanceof ApiError
@@ -201,6 +208,7 @@ export default function OwnerDashboardPage() {
       setActionMessage(
         `บันทึกอัตราค่าไฟ/น้ำสำเร็จ (โหมด ${updated.electricity_rate_mode} · ค่าน้ำ ${formatDecimal(updated.water_rate_per_m3_thb, 2)} บาท/ลบ.ม.)`
       );
+      await loadDashboard(true);
     } catch (err: unknown) {
       const msg =
         err instanceof ApiError
@@ -619,6 +627,7 @@ export default function OwnerDashboardPage() {
                   onSubmitMaintenance={handleRecordMaintenance}
                 />
               ) : null}
+              <AuditTrailPanel logs={auditLogs} />
             </div>
           )}
         </>

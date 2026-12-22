@@ -174,6 +174,19 @@ class MaintenanceType(StrEnum):
     INSPECTION = "INSPECTION"
 
 
+class AuditAction(StrEnum):
+    LOCKER_MANUAL_OVERRIDE = "LOCKER_MANUAL_OVERRIDE"
+    TARIFF_SETTINGS_UPDATED = "TARIFF_SETTINGS_UPDATED"
+    MAINTENANCE_RECORDED = "MAINTENANCE_RECORDED"
+    MACHINE_UPDATED = "MACHINE_UPDATED"
+
+
+class AuditSeverity(StrEnum):
+    INFO = "INFO"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+
+
 # Strict finite-state transition contract for bookings
 ALLOWED_BOOKING_TRANSITIONS: dict[BookingStatus, set[BookingStatus]] = {
     BookingStatus.RESERVED: {
@@ -453,6 +466,20 @@ class MaintenanceLogOut(BaseModel):
 class MaintenanceRecordResponse(BaseModel):
     machine: MachineOut
     log: MaintenanceLogOut
+
+
+class AuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, extra="ignore")
+
+    id: PyObjectId
+    action: AuditAction
+    severity: AuditSeverity
+    actor: str
+    target_type: str
+    target_id: str
+    summary: str
+    changes: dict[str, Any] = Field(default_factory=dict)
+    created_at: UtcDatetime
 
 
 # ---------------------------------------------------------------------------

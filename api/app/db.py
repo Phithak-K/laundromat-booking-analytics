@@ -24,6 +24,7 @@ TELEMETRY_COLLECTION = "machine_telemetry"
 CYCLE_LOGS_COLLECTION = "machine_cycle_logs"
 USERS_COLLECTION = "users"
 MAINTENANCE_LOGS_COLLECTION = "maintenance_logs"
+AUDIT_LOGS_COLLECTION = "audit_logs"
 TELEMETRY_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 
 # MongoDB partialFilterExpression does NOT support $ne / $nin; always enumerate with $in.
@@ -288,6 +289,36 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "performed_at": {"bsonType": "date"},
         },
     },
+    "audit_logs": {
+        "bsonType": "object",
+        "required": [
+            "action",
+            "severity",
+            "actor",
+            "target_type",
+            "target_id",
+            "summary",
+            "changes",
+            "created_at",
+        ],
+        "properties": {
+            "action": {
+                "enum": [
+                    "LOCKER_MANUAL_OVERRIDE",
+                    "TARIFF_SETTINGS_UPDATED",
+                    "MAINTENANCE_RECORDED",
+                    "MACHINE_UPDATED",
+                ]
+            },
+            "severity": {"enum": ["INFO", "MEDIUM", "HIGH"]},
+            "actor": {"bsonType": "string", "minLength": 1, "maxLength": 60},
+            "target_type": {"bsonType": "string", "minLength": 1, "maxLength": 40},
+            "target_id": {"bsonType": "string", "minLength": 1, "maxLength": 60},
+            "summary": {"bsonType": "string", "minLength": 1, "maxLength": 300},
+            "changes": {"bsonType": "object"},
+            "created_at": {"bsonType": "date"},
+        },
+    },
 }
 
 
@@ -502,6 +533,16 @@ class DatabaseManager:
         await self.db[MAINTENANCE_LOGS_COLLECTION].create_index(
             [("performed_at", DESCENDING)],
             name="idx_maintenance_logs_time",
+        )
+
+        # audit_logs immutable security & operations trail indexes
+        await self.db[AUDIT_LOGS_COLLECTION].create_index(
+            [("created_at", DESCENDING)],
+            name="idx_audit_logs_created",
+        )
+        await self.db[AUDIT_LOGS_COLLECTION].create_index(
+            [("action", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_audit_logs_action_created",
         )
         logger.info("Ensured MongoDB indexes and Time-Series collection.")
 

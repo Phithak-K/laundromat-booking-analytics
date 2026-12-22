@@ -11,6 +11,8 @@ from pymongo.errors import DuplicateKeyError
 
 from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
+    AuditAction,
+    AuditSeverity,
     MachineCreate,
     MachineOut,
     MachineScheduleSlotOut,
@@ -22,7 +24,7 @@ from app.schemas import (
     MaintenanceRecordCreate,
     MaintenanceRecordResponse,
 )
-from app.services import booking_service, maintenance_service, simulator_service
+from app.services import audit_service, booking_service, maintenance_service, simulator_service
 from app.services.ws_manager import WebSocketManager
 from app.utils.owner_auth import require_owner_access
 from app.utils.serializers import (
@@ -168,6 +170,10 @@ async def update_machine(
             detail="At least one field must be provided for update.",
         )
 
+    existing_doc = await db.machines.find_one({"_id": machine_oid})
+    if existing_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
+
     updates["updated_at"] = utc_now()
     updated_doc = await db.machines.find_one_and_update(
         {"_id": machine_oid},
@@ -176,6 +182,33 @@ async def update_machine(
     )
     if updated_doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
+
+    diff: dict[str, Any] = {}
+    if payload.status is not None and existing_doc.get("status") != payload.status.value:
+        diff["status"] = f"{existing_doc.get('status')} -> {payload.status.value}"
+    if payload.label is not None and existing_doc.get("label") != payload.label.strip():
+        diff["label"] = f"{existing_doc.get('label')} -> {payload.label.strip()}"
+    if (
+        payload.maintenance_threshold_cycles is not None
+        and existing_doc.get("maintenance_threshold_cycles") != payload.maintenance_threshold_cycles
+    ):
+        diff["maintenance_threshold_cycles"] = (
+            f"{existing_doc.get('maintenance_threshold_cycles')} -> {payload.maintenance_threshold_cycles}"
+        )
+    if payload.pricing is not None:
+        diff["pricing_updated"] = f"base={payload.pricing.base_price_thb:.2f}"
+
+    if diff:
+        await audit_service.record_audit_log(
+            db,
+            action=AuditAction.MACHINE_UPDATED,
+            severity=AuditSeverity.MEDIUM,
+            actor="OWNER",
+            target_type="machine",
+            target_id=str(updated_doc.get("code", machine_id)),
+            summary=f"แก้ไขข้อมูลเครื่อง {updated_doc.get('code')} ({', '.join(diff.keys())})",
+            changes=diff,
+        )
 
     return MachineOut.model_validate(serialize_mongo_doc(updated_doc))
 
