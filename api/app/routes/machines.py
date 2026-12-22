@@ -1,4 +1,4 @@
-"""Machine inventory & live status routes (initial CRUD scaffold)."""
+"""Machine inventory, live status, schedule, unload, and maintenance routes."""
 
 from __future__ import annotations
 

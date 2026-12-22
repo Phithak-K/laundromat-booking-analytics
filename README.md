@@ -65,11 +65,23 @@ flowchart LR
 
 ```mermaid
 erDiagram
+    USERS ||--o{ BOOKINGS : "creates (customer_user_id)"
     MACHINES ||--o{ BOOKINGS : "reserved_by (machine_id)"
     MACHINES ||--o{ MACHINE_CYCLE_LOGS : "records_cycles (machine_id)"
     MACHINES ||--o{ MAINTENANCE_LOGS : "serviced_by (machine_id)"
     MACHINES ||--o{ MACHINE_TELEMETRY : "emits (meta.machine_id)"
     HOLDING_SLOTS |o--o| BOOKINGS : "holds (current_booking_id)"
+
+    USERS {
+        ObjectId _id PK
+        string email UK
+        string display_name
+        string password_hash "PBKDF2-HMAC-SHA256"
+        string role "CUSTOMER | OWNER"
+        bool email_notifications_enabled
+        datetime created_at
+        datetime updated_at
+    }
 
     MACHINES {
         ObjectId _id PK
@@ -234,7 +246,7 @@ erDiagram
    docker compose up --build
    ```
 
-   > หมายเหตุ: ระบบจะตั้งค่า Replica Set `rs0`, สร้าง Time-Series collection (`machine_telemetry`), เปิด `$jsonSchema` validators ทั้ง 5 คอลเลกชัน (`machines`, `bookings`, `holding_slots`, `store_settings`, `machine_cycle_logs`) + Indexes และเติมข้อมูลเริ่มต้น (`store_settings` โหมด `FLAT`, เครื่องซัก 4 ตู้ `W-10A`/`W-10B`/`W-14A`/`W-18A` + เครื่องอบ 2 ตู้ `D-14A`/`D-18A`, ช่องตะกร้า `H-01`–`H-03` โหมด `BASKET`, ตู้ล็อกเกอร์ `L-01`–`L-02` โหมด `LOCKER` และตั๋วจองตัวอย่าง 1 รายการ) ให้อัตโนมัติ นอกจากนี้สามารถเลือกสร้างข้อมูลพยากรณ์ย้อนหลัง **30 / 60 / 90 วัน** บนหน้า `/owner` (`POST /api/analytics/seed-history`) เพื่อดูกราฟ บันทึกรอบใช้งานเครื่อง และพยากรณ์ได้ทันที
+   > หมายเหตุ: ระบบจะตั้งค่า Replica Set `rs0`, สร้าง Time-Series collection (`machine_telemetry`), เปิด `$jsonSchema` validators ทั้ง 8 คอลเลกชัน (`machines`, `bookings`, `holding_slots`, `store_settings`, `machine_cycle_logs`, `users`, `maintenance_logs`, `audit_logs`) + Indexes และเติมข้อมูลเริ่มต้น (`store_settings` โหมด `FLAT`, เครื่องซัก 4 ตู้ `W-10A`/`W-10B`/`W-14A`/`W-18A` + เครื่องอบ 2 ตู้ `D-14A`/`D-18A`, ช่องตะกร้า `H-01`–`H-03` โหมด `BASKET`, ตู้ล็อกเกอร์ `L-01`–`L-02` โหมด `LOCKER` และตั๋วจองตัวอย่าง 1 รายการ) ให้อัตโนมัติ นอกจากนี้สามารถเลือกสร้างข้อมูลพยากรณ์ย้อนหลัง **30 / 60 / 90 วัน** บนหน้า `/owner` (`POST /api/analytics/seed-history`) เพื่อดูกราฟ บันทึกรอบใช้งานเครื่อง และพยากรณ์ได้ทันที
 
 3. เปิดใช้งานผ่านเบราว์เซอร์:
    - **หน้าแรก (สลับบทบาท & เช็กสถานะระบบ):** http://localhost:3001

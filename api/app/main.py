@@ -73,8 +73,9 @@ def create_app() -> FastAPI:
         title="SpinFlow — Smart Laundromat Booking & Analytics API",
         version=settings.app_version,
         description=(
-            "Initial scaffold powered by FastAPI, PyMongo Native AsyncMongoClient, "
-            "MongoDB Replica Set (Transactions + Change Streams + Time-Series), and Redis."
+            "Smart Laundromat Queue Booking, Graceful Turnover, Virtual IoT Simulator, "
+            "and NoSQL Analytics API powered by FastAPI, PyMongo Native AsyncMongoClient, "
+            "MongoDB 8 Replica Set (Transactions + Change Streams + Time-Series), and Redis 7."
         ),
         lifespan=lifespan,
     )
@@ -132,7 +133,7 @@ def create_app() -> FastAPI:
             await websocket.send_json(
                 {
                     "type": "connected",
-                    "message": "Subscribed to SpinFlow live updates (scaffold).",
+                    "message": "Subscribed to SpinFlow live updates.",
                 }
             )
             while True:
