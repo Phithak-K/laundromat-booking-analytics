@@ -27,6 +27,7 @@ import type {
   ActiveCycleInfo,
   CycleStartItem,
   CycleTimingMode,
+  LiveWeatherOut,
   MachineOut,
   MachineStatus,
   PaymentMethod,
@@ -65,6 +66,7 @@ export default function IoTSimulatorPage() {
   const [timingMode, setTimingMode] = useState<CycleTimingMode>("DEMO");
   const [durationMinutes, setDurationMinutes] = useState<number>(30);
   const [weatherCondition, setWeatherCondition] = useState<WeatherCondition>("SUNNY");
+  const [weatherSyncedOnce, setWeatherSyncedOnce] = useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("COIN");
   const [insertedByMachine, setInsertedByMachine] = useState<Record<string, number>>({});
 
@@ -157,6 +159,16 @@ export default function IoTSimulatorPage() {
     }
     return map;
   }, [telemetry, liveRecordByMachine]);
+
+  const handleLiveWeatherLoaded = useCallback(
+    (weather: LiveWeatherOut) => {
+      if (!weatherSyncedOnce) {
+        setWeatherCondition(weather.weather_condition);
+        setWeatherSyncedOnce(true);
+      }
+    },
+    [weatherSyncedOnce]
+  );
 
   const handleSelectBayMachine = useCallback((m: MachineOut) => {
     setMachineId(m.id);
@@ -442,6 +454,7 @@ export default function IoTSimulatorPage() {
             timingMode={timingMode}
             durationMinutes={durationMinutes}
             busyAction={busyAction}
+            onWeatherLoaded={handleLiveWeatherLoaded}
             onStartRushHour={() => void handleStartRushHour()}
             onStopAll={() => void handleStopAll()}
             onResetCompletedAll={() => void handleResetCompletedMachines()}

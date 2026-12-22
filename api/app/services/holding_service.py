@@ -34,8 +34,10 @@ from app.schemas import (
     HoldingSlotType,
     MachineStatus,
 )
+from app.services import email_service
 from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
 from app.utils.serializers import (
+    decimal128_to_decimal,
     ensure_utc,
     object_id_to_str,
     prepare_mongo_doc,
@@ -216,8 +218,20 @@ async def assign_booking_to_holding_slot(
                 session=session,
             )
 
+    slot_out = to_holding_slot_out(updated_slot)
+    email_service.notify_moved_to_holding(
+        to_email=booking_doc.get("customer_email"),
+        customer_alias=str(booking_doc.get("customer_alias") or "ลูกค้า"),
+        booking_code=str(booking_doc.get("booking_code") or ""),
+        machine_code=str(booking_doc.get("machine_code") or ""),
+        slot_code=slot_out.slot_code,
+        slot_type=slot_out.slot_type.value,
+        zone=slot_out.zone,
+        one_time_pin=one_time_pin,
+    )
+
     return HoldingSlotAssignResponse(
-        slot=to_holding_slot_out(updated_slot),
+        slot=slot_out,
         booking_id=object_id_to_str(booking_oid),
         machine_released=machine_res.modified_count > 0 or machine_res.matched_count > 0,
         one_time_pin=one_time_pin,
@@ -292,7 +306,12 @@ async def release_holding_slot(
                 )
 
             completed_booking_id: str | None = None
+            completed_booking_doc: dict[str, Any] | None = None
             if linked_booking_oid is not None:
+                completed_booking_doc = await db.bookings.find_one(
+                    {"_id": linked_booking_oid},
+                    session=session,
+                )
                 await db.bookings.update_one(
                     {
                         "_id": linked_booking_oid,
@@ -310,6 +329,17 @@ async def release_holding_slot(
                     session=session,
                 )
                 completed_booking_id = object_id_to_str(linked_booking_oid)
+
+    if completed_booking_doc is not None:
+        total_raw = (completed_booking_doc.get("pricing_snapshot") or {}).get("total_thb")
+        total_str = f"{decimal128_to_decimal(total_raw):.2f}" if total_raw is not None else "0.00"
+        email_service.notify_pickup_completed(
+            to_email=completed_booking_doc.get("customer_email"),
+            customer_alias=str(completed_booking_doc.get("customer_alias") or "ลูกค้า"),
+            booking_code=str(completed_booking_doc.get("booking_code") or ""),
+            machine_code=str(completed_booking_doc.get("machine_code") or ""),
+            total_thb=total_str,
+        )
 
     return HoldingSlotReleaseResponse(
         slot=to_holding_slot_out(updated_slot),

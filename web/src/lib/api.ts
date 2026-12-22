@@ -8,6 +8,10 @@ import type {
   BookingOut,
   BookingStatus,
   BookingTransitionRequest,
+  CustomerAuthResponse,
+  CustomerLoginRequest,
+  CustomerRegisterRequest,
+  CustomerUserOut,
   ExpireHoldsResponse,
   HealthResponse,
   HistoricalSeedRequest,
@@ -19,6 +23,7 @@ import type {
   HoldingSlotReleaseRequest,
   HoldingSlotReleaseResponse,
   HoldingSlotType,
+  LiveWeatherOut,
   MachineCreate,
   MachineOut,
   MachineStatus,
@@ -36,6 +41,7 @@ import type {
   TelemetryEmitRequest,
   TelemetryRecordOut,
   TemperatureAnalyticsOut,
+  TestEmailResponse,
 } from "@/types/domain";
 
 export class ApiError extends Error {
@@ -79,6 +85,7 @@ function extractErrorDetail(payload: unknown, fallback: string): string {
 }
 
 const OWNER_PASSCODE_STORAGE_KEY = "spinflow_owner_passcode";
+const CUSTOMER_TOKEN_STORAGE_KEY = "spinflow_customer_token";
 
 export function getStoredOwnerPasscode(): string | null {
   if (typeof window === "undefined") {
@@ -106,6 +113,32 @@ export function setStoredOwnerPasscode(passcode: string | null): void {
   }
 }
 
+export function getStoredCustomerToken(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.localStorage.getItem(CUSTOMER_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredCustomerToken(token: string | null): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (token) {
+      window.localStorage.setItem(CUSTOMER_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(CUSTOMER_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 async function requestJson<TResponse>(
   path: string,
   init?: RequestInit
@@ -121,6 +154,10 @@ async function requestJson<TResponse>(
   const ownerPasscode = getStoredOwnerPasscode();
   if (ownerPasscode && !headers.has("X-Owner-Passcode")) {
     headers.set("X-Owner-Passcode", ownerPasscode);
+  }
+  const customerToken = getStoredCustomerToken();
+  if (customerToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${customerToken}`);
   }
 
   const response = await fetch(url, {
@@ -146,6 +183,45 @@ async function requestJson<TResponse>(
 
 export function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/api/health");
+}
+
+export function getCurrentWeather(forceRefresh = false): Promise<LiveWeatherOut> {
+  const suffix = forceRefresh ? "?force_refresh=true" : "";
+  return requestJson<LiveWeatherOut>(`/api/weather/current${suffix}`);
+}
+
+export function registerCustomer(
+  payload: CustomerRegisterRequest
+): Promise<CustomerAuthResponse> {
+  return requestJson<CustomerAuthResponse>("/api/auth/register", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function loginCustomer(
+  payload: CustomerLoginRequest
+): Promise<CustomerAuthResponse> {
+  return requestJson<CustomerAuthResponse>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getCurrentCustomer(): Promise<CustomerUserOut> {
+  return requestJson<CustomerUserOut>("/api/auth/me");
+}
+
+export function logoutCustomer(): Promise<{ logged_out: boolean }> {
+  return requestJson<{ logged_out: boolean }>("/api/auth/logout", {
+    method: "POST",
+  });
+}
+
+export function sendTestEmail(): Promise<TestEmailResponse> {
+  return requestJson<TestEmailResponse>("/api/auth/test-email", {
+    method: "POST",
+  });
 }
 
 export function getStoreSettings(): Promise<StoreSettingsOut> {
@@ -215,11 +291,15 @@ export function unloadMachine(machineId: string): Promise<MachineUnloadResponse>
 
 export function listBookings(params?: {
   status?: BookingStatus;
+  mine?: boolean;
   limit?: number;
 }): Promise<BookingOut[]> {
   const query = new URLSearchParams();
   if (params?.status) {
     query.set("status", params.status);
+  }
+  if (params?.mine) {
+    query.set("mine", "true");
   }
   if (params?.limit !== undefined) {
     query.set("limit", String(params.limit));

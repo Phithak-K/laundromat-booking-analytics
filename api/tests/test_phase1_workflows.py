@@ -14,7 +14,7 @@ from bson import ObjectId
 from fastapi import HTTPException
 import pytest
 
-from app.db import COLLECTION_JSON_SCHEMAS, CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION
+from app.db import COLLECTION_JSON_SCHEMAS, CYCLE_LOGS_COLLECTION, TELEMETRY_COLLECTION, USERS_COLLECTION
 from app.schemas import (
     BookingCreate,
     BookingStatus,
@@ -235,9 +235,11 @@ class _FakeDb:
         self.holding_slots = _FakeCollection(holding_slots)
         self.store_settings = _FakeCollection([prepare_mongo_doc(settings_service.default_store_settings_doc())])
         self.machine_cycle_logs = _FakeCollection([])
+        self.users = _FakeCollection([])
         self._collections: dict[str, _FakeCollection] = {
             TELEMETRY_COLLECTION: _FakeCollection([]),
             CYCLE_LOGS_COLLECTION: self.machine_cycle_logs,
+            USERS_COLLECTION: self.users,
         }
 
     def __getitem__(self, name: str) -> _FakeCollection:
@@ -261,6 +263,9 @@ class _FakeRedis:
             return False
         self.store[key] = value
         return True
+
+    async def get(self, key: str) -> str | None:
+        return self.store.get(key)
 
     async def delete(self, key: str) -> int:
         return 1 if self.store.pop(key, None) is not None else 0
@@ -308,6 +313,7 @@ def test_json_schema_validators_cover_core_collections() -> None:
         "holding_slots",
         "store_settings",
         "machine_cycle_logs",
+        "users",
     }
     assert COLLECTION_JSON_SCHEMAS["machines"]["properties"]["cycle_count"]["bsonType"] == "int"
     assert (

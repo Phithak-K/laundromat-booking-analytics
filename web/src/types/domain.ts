@@ -105,6 +105,51 @@ export interface OwnerAuthStatusOut {
   mode: string;
 }
 
+export interface CustomerRegisterRequest {
+  email: string;
+  password: string;
+  display_name: string;
+}
+
+export interface CustomerLoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface CustomerUserOut {
+  id: ObjectIdString;
+  email: string;
+  display_name: string;
+  role: string;
+  email_notifications_enabled: boolean;
+  created_at: IsoDateString;
+}
+
+export interface CustomerAuthResponse {
+  access_token: string;
+  token_type: string;
+  user: CustomerUserOut;
+}
+
+export interface TestEmailResponse {
+  sent: boolean;
+  detail: string;
+  recipient: string;
+}
+
+export interface LiveWeatherOut {
+  weather_condition: WeatherCondition;
+  city: string;
+  description: string;
+  temp_c: number;
+  humidity_pct: number;
+  rain_1h_mm: number;
+  weather_code: number;
+  source: string;
+  cached: boolean;
+  fetched_at: IsoDateString;
+}
+
 export interface MachinePricing {
   base_price_thb: DecimalString;
   warm_surcharge_thb: DecimalString;
@@ -199,6 +244,8 @@ export interface BookingOut {
   machine_id: ObjectIdString;
   machine_code: string;
   customer_alias: string;
+  customer_user_id: ObjectIdString | null;
+  customer_email: string | null;
   water_temp: WaterTemperature;
   status: BookingStatus;
   pricing_snapshot: PricingSnapshot;

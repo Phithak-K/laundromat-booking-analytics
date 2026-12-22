@@ -261,6 +261,74 @@ class OwnerAuthStatusOut(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Customer Auth (`users`) & Live Weather (`OpenWeatherMap + Redis`)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_email(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Expected an email string.")
+    cleaned = value.strip().lower()
+    if "@" not in cleaned or "." not in cleaned.split("@")[-1] or len(cleaned) < 5 or len(cleaned) > 120:
+        raise ValueError("กรุณากรอกอีเมลให้ถูกต้อง (เช่น name@gmail.com)")
+    return cleaned
+
+
+EmailStrNormalized = Annotated[str, BeforeValidator(_normalize_email)]
+
+
+class CustomerRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStrNormalized
+    password: str = Field(min_length=6, max_length=128)
+    display_name: str = Field(min_length=2, max_length=60)
+
+
+class CustomerLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStrNormalized
+    password: str = Field(min_length=1, max_length=128)
+
+
+class CustomerUserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, extra="ignore")
+
+    id: PyObjectId
+    email: str
+    display_name: str
+    role: str = "CUSTOMER"
+    email_notifications_enabled: bool = True
+    created_at: UtcDatetime
+
+
+class CustomerAuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: CustomerUserOut
+
+
+class TestEmailResponse(BaseModel):
+    sent: bool
+    detail: str
+    recipient: str
+
+
+class LiveWeatherOut(BaseModel):
+    weather_condition: WeatherCondition
+    city: str
+    description: str
+    temp_c: float
+    humidity_pct: int
+    rain_1h_mm: float = 0.0
+    weather_code: int = 800
+    source: str
+    cached: bool = False
+    fetched_at: UtcDatetime
+
+
+# ---------------------------------------------------------------------------
 # Machine Schemas
 # ---------------------------------------------------------------------------
 
@@ -386,6 +454,8 @@ class BookingOut(BaseModel):
     machine_id: PyObjectId
     machine_code: str
     customer_alias: str
+    customer_user_id: PyObjectId | None = None
+    customer_email: str | None = None
     water_temp: WaterTemperature
     status: BookingStatus
     pricing_snapshot: PricingSnapshot
@@ -539,7 +609,7 @@ class CycleStartItem(BaseModel):
     step_delay_ms: int = Field(default=1600, ge=0, le=5000)
     stagger_delay_ms: int = Field(default=0, ge=0, le=5000)
     realtime_tick_seconds: int = Field(default=15, ge=1, le=60)
-    weather_condition: WeatherCondition = WeatherCondition.SUNNY
+    weather_condition: WeatherCondition | None = None
     payment_method: PaymentMethod = PaymentMethod.COIN
     payment_inserted_thb: MoneyDecimal | None = Field(default=None, ge=Decimal("0.00"))
     booking_id: PyObjectId | None = None

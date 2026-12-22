@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 TELEMETRY_COLLECTION = "machine_telemetry"
 CYCLE_LOGS_COLLECTION = "machine_cycle_logs"
+USERS_COLLECTION = "users"
 TELEMETRY_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 
 # MongoDB partialFilterExpression does NOT support $ne / $nin; always enumerate with $in.
@@ -229,6 +230,27 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "tariff_applied": {"enum": ["FLAT", "TOU_ON_PEAK", "TOU_OFF_PEAK"]},
         },
     },
+    "users": {
+        "bsonType": "object",
+        "required": [
+            "email",
+            "display_name",
+            "password_hash",
+            "role",
+            "email_notifications_enabled",
+            "created_at",
+            "updated_at",
+        ],
+        "properties": {
+            "email": {"bsonType": "string", "minLength": 5, "maxLength": 120},
+            "display_name": {"bsonType": "string", "minLength": 2, "maxLength": 60},
+            "password_hash": {"bsonType": "string", "minLength": 16},
+            "role": {"enum": ["CUSTOMER", "OWNER"]},
+            "email_notifications_enabled": {"bsonType": "bool"},
+            "created_at": {"bsonType": "date"},
+            "updated_at": {"bsonType": "date"},
+        },
+    },
 }
 
 
@@ -415,6 +437,13 @@ class DatabaseManager:
         await self.db[CYCLE_LOGS_COLLECTION].create_index(
             [("source", ASCENDING), ("weather_condition", ASCENDING), ("completed_at", DESCENDING)],
             name="idx_cycle_logs_source_weather",
+        )
+
+        # users unique email index
+        await self.db[USERS_COLLECTION].create_index(
+            [("email", ASCENDING)],
+            unique=True,
+            name="uq_users_email",
         )
         logger.info("Ensured MongoDB indexes and Time-Series collection.")
 

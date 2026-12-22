@@ -6,6 +6,7 @@ import type { FormEvent } from "react";
 import { AppShell } from "@/components/AppShell";
 import { EmptyState } from "@/components/EmptyState";
 import { LiveClockBadge } from "@/components/LiveClockBadge";
+import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
 import { MetricCard } from "@/components/MetricCard";
 import { ShopFloorBay } from "@/components/ShopFloorBay";
 import { ForecastSection } from "@/components/owner/ForecastSection";
@@ -332,6 +333,7 @@ export default function OwnerDashboardPage() {
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2.5">
               <LiveClockBadge />
+              <LiveWeatherBadge />
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${
                   wsStatus === "connected"

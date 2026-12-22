@@ -14,7 +14,17 @@ from pymongo.errors import PyMongoError
 
 from app.config import Settings, get_settings
 from app.db import DatabaseManager
-from app.routes import analytics, bookings, health, holding, machines, settings as settings_route, simulator
+from app.routes import (
+    analytics,
+    auth,
+    bookings,
+    health,
+    holding,
+    machines,
+    settings as settings_route,
+    simulator,
+    weather,
+)
 from app.seed import seed_initial_data
 from app.services.simulator_service import SimulatorCycleManager
 from app.services.ws_manager import WebSocketManager
@@ -74,7 +84,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-Owner-Passcode"],
     )
 
     @app.middleware("http")
@@ -103,6 +113,8 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(health.router)
+    app.include_router(auth.router)
+    app.include_router(weather.router)
     app.include_router(settings_route.router)
     app.include_router(machines.router)
     app.include_router(bookings.router)

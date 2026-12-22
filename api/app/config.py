@@ -36,6 +36,26 @@ class Settings(BaseSettings):
     holding_grace_period_minutes: int = 15
     owner_passcode: str = "1234"
     enforce_owner_auth: bool = False
+    auth_secret_key: str = "spinflow-dev-change-me-in-production"
+    auth_token_ttl_seconds: int = 604800
+
+    # SMTP Email Notifications (disabled by default unless credentials & MAIL_ENABLED=true are provided)
+    mail_enabled: bool = False
+    mail_mailer: str = "smtp"
+    mail_host: str = "smtp.gmail.com"
+    mail_port: int = 465
+    mail_username: str = ""
+    mail_password: str = ""
+    mail_encryption: str = "tls"
+    mail_from_address: str = ""
+    mail_from_name: str = "SpinFlow Smart Laundromat"
+
+    # Live OpenWeatherMap API + Redis Cache
+    openweather_api_key: str = ""
+    weather_city: str = "Bangkok"
+    weather_lat: float = 13.7563
+    weather_lon: float = 100.5018
+    weather_cache_ttl_seconds: int = 900
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -2,8 +2,9 @@
 
 import { CycleCountdown } from "@/components/CycleCountdown";
 import { LiveClockBadge } from "@/components/LiveClockBadge";
+import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
 import type { LiveSocketStatus } from "@/lib/useLiveUpdates";
-import type { ActiveCycleInfo, CycleTimingMode, MachineOut } from "@/types/domain";
+import type { ActiveCycleInfo, CycleTimingMode, LiveWeatherOut, MachineOut } from "@/types/domain";
 
 export interface FleetControlBarProps {
   wsStatus: LiveSocketStatus;
@@ -13,6 +14,7 @@ export interface FleetControlBarProps {
   timingMode: CycleTimingMode;
   durationMinutes: number;
   busyAction: string | null;
+  onWeatherLoaded?: (weather: LiveWeatherOut) => void;
   onStartRushHour: () => void;
   onStopAll: () => void;
   onResetCompletedAll: () => void;
@@ -29,6 +31,7 @@ export function FleetControlBar({
   timingMode,
   durationMinutes,
   busyAction,
+  onWeatherLoaded,
   onStartRushHour,
   onStopAll,
   onResetCompletedAll,
@@ -42,6 +45,7 @@ export function FleetControlBar({
       <section className="sf-glass-elevated flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <LiveClockBadge />
+          <LiveWeatherBadge onWeatherLoaded={onWeatherLoaded} />
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${
               wsStatus === "connected"

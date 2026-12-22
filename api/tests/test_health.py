@@ -12,23 +12,29 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
 
+from app.config import Settings
 from app.db import (
     ACTIVE_BOOKINGS_PARTIAL_FILTER,
     ACTIVE_BOOKINGS_PARTIAL_INDEX_SPEC,
     TELEMETRY_COLLECTION,
     get_db_manager,
+    get_mongo_db,
 )
 from app.main import create_app
 from app.schemas import (
     ALLOWED_BOOKING_TRANSITIONS,
     BookingStatus,
+    CustomerLoginRequest,
+    CustomerRegisterRequest,
     HoldingSlotType,
     MachineCreate,
     MachineEnergyProfile,
     MachinePricing,
     MachineType,
     WaterTemperature,
+    WeatherCondition,
 )
+from app.services import auth_service, weather_service
 from app.services.holding_service import build_holding_slot_doc, to_holding_slot_out
 from app.services.pricing_service import calculate_initial_pricing_snapshot
 from app.services.ws_manager import CHANGE_STREAM_COLLECTIONS, WebSocketManager
@@ -236,3 +242,90 @@ def test_owner_passcode_guard_verify_endpoint_and_constant_time() -> None:
     ok_resp = client.post("/api/settings/verify-owner", json={"passcode": "1234"})
     assert ok_resp.status_code == 200
     assert ok_resp.json()["authorized"] is True
+
+
+def test_openweather_code_mapping_and_redis_cache() -> None:
+    assert weather_service.map_openweather_code(500, 0.0) == WeatherCondition.RAINY
+    assert weather_service.map_openweather_code(202, 0.0) == WeatherCondition.RAINY
+    assert weather_service.map_openweather_code(800, 1.2) == WeatherCondition.RAINY
+    assert weather_service.map_openweather_code(800, 0.0) == WeatherCondition.SUNNY
+    assert weather_service.map_openweather_code(801, 0.0) == WeatherCondition.SUNNY
+    assert weather_service.map_openweather_code(803, 0.0) == WeatherCondition.CLOUDY
+
+
+@pytest.mark.asyncio
+async def test_customer_auth_register_login_and_redis_revocation() -> None:
+    from tests.test_phase1_workflows import _FakeDb, _FakeRedis
+
+    db = _FakeDb()
+    redis_fake = _FakeRedis()
+    test_settings = Settings(
+        auth_secret_key="unit-test-secret-key",
+        mail_enabled=False,
+        openweather_api_key="",
+    )
+
+    reg = await auth_service.register_customer(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        CustomerRegisterRequest(
+            email="Mint@Example.com",
+            password="password123",
+            display_name="คุณมิ้นท์",
+        ),
+        settings=test_settings,
+    )
+    assert reg.user.email == "mint@example.com"
+    assert reg.user.display_name == "คุณมิ้นท์"
+    assert "password_hash" not in json.loads(reg.user.model_dump_json())
+
+    # Valid login returns signed Bearer token
+    logged = await auth_service.login_customer(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        CustomerLoginRequest(email="mint@example.com", password="password123"),
+        settings=test_settings,
+    )
+    resolved = await auth_service.resolve_customer_from_token(
+        logged.access_token,
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        test_settings,
+    )
+    assert resolved is not None and resolved.email == "mint@example.com"
+
+    # Revoking token via Redis prevents reuse
+    await auth_service.logout_customer(
+        logged.access_token,
+        redis_fake,  # type: ignore[arg-type]
+        settings=test_settings,
+    )
+    revoked_check = await auth_service.resolve_customer_from_token(
+        logged.access_token,
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        test_settings,
+    )
+    assert revoked_check is None
+
+
+def test_create_booking_endpoint_requires_customer_login() -> None:
+    from tests.test_phase1_workflows import _FakeDb
+
+    app = create_app()
+    fake_db = _FakeDb()
+    stub_mgr = _HealthyStubDbManager()
+    stub_mgr.redis = None  # type: ignore[attr-defined]
+    app.dependency_overrides[get_db_manager] = lambda: stub_mgr
+    app.dependency_overrides[get_mongo_db] = lambda: fake_db
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/bookings",
+        json={
+            "machine_id": str(ObjectId()),
+            "customer_alias": "Guest",
+            "water_temp": "COLD",
+        },
+    )
+    assert resp.status_code == 401

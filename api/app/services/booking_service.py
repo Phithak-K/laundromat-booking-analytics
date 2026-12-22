@@ -11,7 +11,7 @@ Key NoSQL mechanisms:
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 import logging
 import secrets
@@ -39,7 +39,7 @@ from app.schemas import (
     WaterTemperature,
     WeatherCondition,
 )
-from app.services import cycle_log_service, holding_service, settings_service
+from app.services import cycle_log_service, email_service, holding_service, settings_service
 from app.services.pricing_service import (
     calculate_initial_pricing_snapshot,
     reconcile_actual_cost,
@@ -138,6 +138,7 @@ async def list_bookings(
     redis_client: aioredis.Redis | None = None,
     *,
     status_filter: BookingStatus | None = None,
+    customer_user_id: str | None = None,
     limit: int = 50,
 ) -> list[BookingOut]:
     """Expire stale holds, then return recent bookings ordered by creation time descending."""
@@ -146,6 +147,8 @@ async def list_bookings(
     query: dict[str, Any] = {}
     if status_filter is not None:
         query["status"] = status_filter.value
+    if customer_user_id is not None:
+        query["customer_user_id"] = str_to_object_id(customer_user_id)
 
     cursor = db.bookings.find(query).sort("created_at", DESCENDING).limit(limit)
     docs = await cursor.to_list(length=limit)
@@ -158,6 +161,8 @@ async def create_booking(
     payload: BookingCreate,
     *,
     hold_ttl_seconds: int = 300,
+    customer_user_id: str | None = None,
+    customer_email: str | None = None,
 ) -> BookingOut:
     """Create a 5-minute held booking using Redis `SET NX EX` + atomic MongoDB `find_one_and_update`."""
     await expire_stale_holds(db, redis_client)
@@ -261,6 +266,8 @@ async def create_booking(
             "machine_id": machine_oid,
             "machine_code": locked_machine["code"],
             "customer_alias": payload.customer_alias.strip(),
+            "customer_user_id": str_to_object_id(customer_user_id) if customer_user_id else None,
+            "customer_email": customer_email.strip().lower() if customer_email else None,
             "water_temp": payload.water_temp.value,
             "status": BookingStatus.RESERVED.value,
             "pricing_snapshot": pricing_snapshot.model_dump(),
@@ -286,7 +293,17 @@ async def create_booking(
         await _rollback_reservation()
         raise
 
-    return BookingOut.model_validate(serialize_mongo_doc(booking_doc))
+    booking_out = BookingOut.model_validate(serialize_mongo_doc(booking_doc))
+    email_service.notify_booking_reserved(
+        to_email=booking_out.customer_email,
+        customer_alias=booking_out.customer_alias,
+        booking_code=booking_out.booking_code,
+        machine_code=booking_out.machine_code,
+        water_temp=booking_out.water_temp.value,
+        total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
+        hold_expires_at=booking_out.hold_expires_at,
+    )
+    return booking_out
 
 
 async def transition_booking_status(
@@ -298,6 +315,7 @@ async def transition_booking_status(
     timing_mode: CycleTimingMode = CycleTimingMode.REALTIME,
     weather_condition: WeatherCondition = WeatherCondition.SUNNY,
     planned_duration_minutes: int = 30,
+    estimated_finish_at: datetime | None = None,
     payment_method: PaymentMethod | None = None,
     amount_inserted_thb: Any | None = None,
     change_returned_thb: Any | None = None,
@@ -473,4 +491,31 @@ async def transition_booking_status(
     updated_doc = await db.bookings.find_one({"_id": booking_oid})
     if updated_doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found after update.")
-    return BookingOut.model_validate(serialize_mongo_doc(updated_doc))
+    booking_out = BookingOut.model_validate(serialize_mongo_doc(updated_doc))
+
+    if payload.target_status == BookingStatus.RUNNING:
+        email_service.notify_wash_started(
+            to_email=booking_out.customer_email,
+            customer_alias=booking_out.customer_alias,
+            booking_code=booking_out.booking_code,
+            machine_code=booking_out.machine_code,
+            water_temp=booking_out.water_temp.value,
+            estimated_finish_at=estimated_finish_at,
+        )
+    elif payload.target_status == BookingStatus.WASH_COMPLETED:
+        email_service.notify_wash_completed(
+            to_email=booking_out.customer_email,
+            customer_alias=booking_out.customer_alias,
+            booking_code=booking_out.booking_code,
+            machine_code=booking_out.machine_code,
+        )
+    elif payload.target_status == BookingStatus.COMPLETED:
+        email_service.notify_pickup_completed(
+            to_email=booking_out.customer_email,
+            customer_alias=booking_out.customer_alias,
+            booking_code=booking_out.booking_code,
+            machine_code=booking_out.machine_code,
+            total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
+        )
+
+    return booking_out

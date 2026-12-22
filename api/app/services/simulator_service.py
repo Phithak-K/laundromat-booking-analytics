@@ -52,7 +52,7 @@ from app.schemas import (
     WaterTemperature,
     WeatherCondition,
 )
-from app.services import booking_service, cycle_log_service, settings_service
+from app.services import booking_service, cycle_log_service, settings_service, weather_service
 from app.services.pricing_service import (
     calculate_initial_pricing_snapshot,
     calculate_telemetry_energy_and_cost,
@@ -594,6 +594,11 @@ class SimulatorCycleManager:
                 total_steps=total_steps,
             )
             self._meta[item.machine_id] = info
+            resolved_weather = item.weather_condition
+            if resolved_weather is None:
+                live_weather = await weather_service.get_current_weather(redis_client)
+                resolved_weather = live_weather.weather_condition
+
             adjusted_item = CycleStartItem(
                 machine_id=item.machine_id,
                 water_temp=chosen_temp,
@@ -602,7 +607,7 @@ class SimulatorCycleManager:
                 step_delay_ms=item.step_delay_ms,
                 stagger_delay_ms=item.stagger_delay_ms,
                 realtime_tick_seconds=item.realtime_tick_seconds,
-                weather_condition=item.weather_condition,
+                weather_condition=resolved_weather,
                 payment_method=item.payment_method,
                 payment_inserted_thb=inserted_thb,
                 booking_id=item.booking_id,
@@ -663,6 +668,12 @@ class SimulatorCycleManager:
                     )
                     b_status = BookingStatus.CHECKED_IN
                 if b_status == BookingStatus.CHECKED_IN:
+                    est_finish = (
+                        real_started_at + timedelta(seconds=item.duration_minutes * 60)
+                        if item.mode == CycleTimingMode.REALTIME
+                        else real_started_at
+                        + timedelta(seconds=max(1, int(round((5 * item.step_delay_ms) / 1000.0))))
+                    )
                     await booking_service.transition_booking_status(
                         db,
                         redis_client,
@@ -673,6 +684,7 @@ class SimulatorCycleManager:
                             amount_inserted_thb=item.payment_inserted_thb,
                             change_returned_thb=change_returned_thb,
                         ),
+                        estimated_finish_at=est_finish,
                     )
             else:
                 await db.machines.update_one(
@@ -795,6 +807,7 @@ class SimulatorCycleManager:
                     if not is_last and item.step_delay_ms > 0:
                         await asyncio.sleep(item.step_delay_ms / 1000.0)
 
+            final_weather = item.weather_condition or WeatherCondition.SUNNY
             completed_at = utc_now()
             if active_booking_doc is not None and linked_booking_id is not None:
                 fresh_booking = await db.bookings.find_one(
@@ -807,7 +820,7 @@ class SimulatorCycleManager:
                         linked_booking_id,
                         BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED),
                         timing_mode=item.mode,
-                        weather_condition=item.weather_condition,
+                        weather_condition=final_weather,
                         planned_duration_minutes=item.duration_minutes,
                         payment_method=item.payment_method,
                         amount_inserted_thb=item.payment_inserted_thb,
@@ -819,7 +832,7 @@ class SimulatorCycleManager:
                     machine_oid=machine_oid,
                     water_temp=item.water_temp,
                     timing_mode=item.mode,
-                    weather_condition=item.weather_condition,
+                    weather_condition=final_weather,
                     started_at=real_started_at,
                     completed_at=completed_at,
                     planned_duration_minutes=item.duration_minutes,

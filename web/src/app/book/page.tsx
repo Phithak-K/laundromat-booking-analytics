@@ -5,19 +5,26 @@ import type { FormEvent } from "react";
 
 import { AppShell } from "@/components/AppShell";
 import { CoinAcceptor } from "@/components/CoinAcceptor";
+import { CustomerAuthGate } from "@/components/CustomerAuthGate";
 import { CycleCountdown } from "@/components/CycleCountdown";
 import { EmptyState } from "@/components/EmptyState";
 import { HoldCountdown } from "@/components/HoldCountdown";
+import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
 import { ShopFloorBay } from "@/components/ShopFloorBay";
 import { StatusBadge } from "@/components/StatusBadge";
 import {
   ApiError,
   createBooking,
+  getCurrentCustomer,
+  getStoredCustomerToken,
   listActiveCycles,
   listBookings,
   listHoldingSlots,
   listMachines,
+  logoutCustomer,
   releaseHoldingSlot,
+  sendTestEmail,
+  setStoredCustomerToken,
   startMultiCycles,
   transitionBooking,
   unloadMachine,
@@ -28,6 +35,7 @@ import type {
   ActiveCycleInfo,
   BookingOut,
   BookingStatus,
+  CustomerUserOut,
   CycleTimingMode,
   HoldingSlotOut,
   MachineOut,
@@ -46,6 +54,9 @@ const TEMP_BUTTON_ACTIVE: Record<WaterTemperature, string> = {
 };
 
 export default function CustomerBookPage() {
+  const [currentUser, setCurrentUser] = useState<CustomerUserOut | null>(null);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [testingEmail, setTestingEmail] = useState<boolean>(false);
   const [machines, setMachines] = useState<MachineOut[]>([]);
   const [bookings, setBookings] = useState<BookingOut[]>([]);
   const [holdingSlots, setHoldingSlots] = useState<HoldingSlotOut[]>([]);
@@ -68,6 +79,39 @@ export default function CustomerBookPage() {
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    async function restoreSession() {
+      const token = getStoredCustomerToken();
+      if (!token) {
+        if (active) {
+          setAuthChecked(true);
+        }
+        return;
+      }
+      try {
+        const user = await getCurrentCustomer();
+        if (active) {
+          setCurrentUser(user);
+          setCustomerAlias(user.display_name);
+        }
+      } catch {
+        setStoredCustomerToken(null);
+        if (active) {
+          setCurrentUser(null);
+        }
+      } finally {
+        if (active) {
+          setAuthChecked(true);
+        }
+      }
+    }
+    void restoreSession();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadData = useCallback(
     async (silent = false) => {
       if (!silent) {
@@ -77,7 +121,7 @@ export default function CustomerBookPage() {
       try {
         const [machineData, bookingData, slotData, activeData] = await Promise.all([
           listMachines(),
-          listBookings({ limit: 15 }),
+          currentUser ? listBookings({ mine: true, limit: 15 }) : Promise.resolve([]),
           listHoldingSlots(),
           listActiveCycles(),
         ]);
@@ -108,12 +152,14 @@ export default function CustomerBookPage() {
         }
       }
     },
-    [selectedMachineId]
+    [selectedMachineId, currentUser]
   );
 
   useEffect(() => {
-    void loadData(false);
-  }, [loadData]);
+    if (authChecked) {
+      void loadData(false);
+    }
+  }, [authChecked, loadData]);
 
   const handleLiveTelemetry = useCallback((record: TelemetryRecordOut) => {
     setLiveTelemetryByMachine((prev) => ({
@@ -165,9 +211,40 @@ export default function CustomerBookPage() {
     : 0;
   const previewTotal = (previewBase + previewSurcharge).toFixed(2);
 
+  async function handleLogout() {
+    try {
+      await logoutCustomer();
+    } catch {
+      // Clear local session even if server request fails
+    }
+    setStoredCustomerToken(null);
+    setCurrentUser(null);
+    setBookings([]);
+    setCustomerAlias("");
+    setFeedback("ออกจากระบบเรียบร้อยแล้ว");
+  }
+
+  async function handleSendTestEmail() {
+    setTestingEmail(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await sendTestEmail();
+      if (res.sent) {
+        setFeedback(`ส่งอีเมลทดสอบจาก SpinFlow Smart Laundromat ไปยัง ${res.recipient} สำเร็จแล้ว! ลองเช็กกล่องจดหมายได้เลย`);
+      } else {
+        setError(`ไม่สามารถส่งอีเมลได้ (${res.detail})`);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : "Failed to send test email");
+    } finally {
+      setTestingEmail(false);
+    }
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedMachineId || !customerAlias.trim()) {
+    if (!currentUser || !selectedMachineId || !customerAlias.trim()) {
       return;
     }
     setSubmitting(true);
@@ -180,9 +257,8 @@ export default function CustomerBookPage() {
         water_temp: waterTemp,
       });
       setFeedback(
-        `จองคิว ${created.booking_code} สำเร็จ (${formatThb(created.pricing_snapshot.total_thb)}) — กรุณา Check-in ภายใน 5 นาที`
+        `จองคิว ${created.booking_code} สำเร็จ (${formatThb(created.pricing_snapshot.total_thb)}) — ส่งแจ้งเตือนไปยัง ${currentUser.email} แล้ว กรุณา Check-in ภายใน 5 นาที`
       );
-      setCustomerAlias("");
       setSelectedMachineId("");
       await loadData(true);
     } catch (err: unknown) {
@@ -244,7 +320,6 @@ export default function CustomerBookPage() {
             step_delay_ms: 1700,
             stagger_delay_ms: 0,
             realtime_tick_seconds: 15,
-            weather_condition: "SUNNY",
             payment_method: method,
             payment_inserted_thb: inserted.toFixed(2),
             booking_id: booking.id,
@@ -345,6 +420,41 @@ export default function CustomerBookPage() {
         />
       ) : (
         <div className="space-y-6">
+          {/* Live Weather & Signed-In Customer Status */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <LiveWeatherBadge />
+            {currentUser ? (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="rounded-xl border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-rose-400/35 hover:text-rose-200"
+              >
+                ออกจากระบบ
+              </button>
+            ) : null}
+          </div>
+
+          {currentUser ? (
+            <div className="sf-glass flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-3 text-xs">
+              <div className="min-w-0">
+                <p className="font-semibold text-white truncate">
+                  สวัสดีคุณ {currentUser.display_name}
+                </p>
+                <p className="text-[11px] text-emerald-300 truncate">
+                  แจ้งเตือนอีเมลเปิดอยู่ ✓ · {currentUser.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={testingEmail}
+                onClick={() => void handleSendTestEmail()}
+                className="shrink-0 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-100 transition hover:bg-cyan-500/25 disabled:opacity-50"
+              >
+                {testingEmail ? "กำลังส่ง..." : "ทดสอบส่งเมล"}
+              </button>
+            </div>
+          ) : null}
+
           {error ? (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/12 px-4 py-3 text-xs text-rose-200">
               {error}
@@ -427,12 +537,25 @@ export default function CustomerBookPage() {
             )}
           </section>
 
-          {/* Booking Form with Live Price Preview */}
-          <form
-            onSubmit={(e) => void handleSubmit(e)}
-            className="sf-glass-elevated space-y-4 rounded-2xl p-4"
-          >
-            <h2 className="text-sm font-bold text-white">2. ยืนยันการจอง (ล็อกคิว 5 นาที)</h2>
+          {/* Require Customer Login before Booking & Ticket Control */}
+          {!currentUser ? (
+            <CustomerAuthGate
+              onAuthenticated={(user) => {
+                setCurrentUser(user);
+                setCustomerAlias(user.display_name);
+                setFeedback(
+                  `เข้าสู่ระบบสำเร็จในชื่อ ${user.display_name} — ระบบจะส่งแจ้งเตือนไปยัง ${user.email} อัตโนมัติ`
+                );
+              }}
+            />
+          ) : (
+            <>
+              {/* Booking Form with Live Price Preview */}
+              <form
+                onSubmit={(e) => void handleSubmit(e)}
+                className="sf-glass-elevated space-y-4 rounded-2xl p-4"
+              >
+                <h2 className="text-sm font-bold text-white">2. ยืนยันการจอง (ล็อกคิว 5 นาที + แจ้งเตือนเมล)</h2>
 
             <div>
               <label htmlFor="customer-alias" className="block text-xs font-semibold text-slate-300">
@@ -520,7 +643,7 @@ export default function CustomerBookPage() {
           {/* Booking Tickets with Interactive Actions */}
           <section className="space-y-3">
             <h2 className="text-sm font-bold text-white">
-              ตั๋วจองล่าสุด <span className="tabular-nums text-slate-400">({bookings.length})</span>
+              ตั๋วจองของฉัน <span className="tabular-nums text-slate-400">({bookings.length})</span>
             </h2>
             {bookings.length === 0 ? (
               <EmptyState
@@ -783,6 +906,8 @@ export default function CustomerBookPage() {
               </div>
             )}
           </section>
+            </>
+          )}
         </div>
       )}
     </AppShell>
