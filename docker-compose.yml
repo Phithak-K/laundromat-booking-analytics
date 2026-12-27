@@ -12,10 +12,11 @@ services:
       - laundromat_mongo_config:/data/configdb
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 5s
+      interval: 30s
       timeout: 5s
       retries: 15
-      start_period: 10s
+      start_period: 15s
+      start_interval: 3s
     restart: unless-stopped
     networks:
       - laundromat_net
@@ -70,9 +71,11 @@ services:
       - laundromat_redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      interval: 30s
       timeout: 3s
       retries: 10
+      start_period: 5s
+      start_interval: 2s
     restart: unless-stopped
     networks:
       - laundromat_net
@@ -125,10 +128,11 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
         ]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 10
-      start_period: 10s
+      start_period: 15s
+      start_interval: 3s
     restart: unless-stopped
     networks:
       - laundromat_net

@@ -365,7 +365,7 @@ async def run_demo_auto_cycle(
     supported_temps = machine_doc.get("supported_temps", [])
     if payload.water_temp.value not in supported_temps:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Temperature {payload.water_temp.value} is not supported by {machine_doc['code']}.",
         )
 
@@ -555,7 +555,7 @@ class SimulatorCycleManager:
                 inserted_thb = quantize_money(item.payment_inserted_thb)
                 if inserted_thb < required_thb:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail=(
                             f"ยอดเงินที่หยอดไม่ครบสำหรับ {machine_doc['code']}: "
                             f"หยอดแล้ว {inserted_thb:.2f} บาท / ต้องใช้ {required_thb:.2f} บาท"

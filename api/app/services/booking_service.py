@@ -267,19 +267,19 @@ async def _create_scheduled_booking(
     """
     if payload.wash_start_at is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="กรุณาระบุเวลาเริ่มซักล่วงหน้า (wash_start_at) สำหรับการจองล่วงหน้า",
         )
 
     wash_start = ensure_utc(payload.wash_start_at)
     if wash_start < now + timedelta(minutes=1):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="เวลาเริ่มซักล่วงหน้าต้องอยู่ในอนาคต (อย่างน้อยอีก 1 นาทีจากปัจจุบัน)",
         )
     if wash_start > now + timedelta(days=7):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="สามารถจองล่วงหน้าได้สูงสุด 7 วัน",
         )
 
@@ -325,7 +325,7 @@ async def _create_scheduled_booking(
                 supported_temps = machine_doc.get("supported_temps", [])
                 if payload.water_temp.value not in supported_temps:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail=(
                             f"Water temperature {payload.water_temp.value} is not supported by "
                             f"{machine_doc.get('code')}."
@@ -345,12 +345,12 @@ async def _create_scheduled_booking(
                 )
                 if pickup_at < wash_end:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail="เวลานัดรับผ้าต้องไม่เร็วกว่าเวลาซักเสร็จ",
                     )
                 if pickup_at > wash_end + timedelta(hours=24):
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail="สามารถกำหนดเวลานัดรับผ้าได้ไม่เกิน 24 ชั่วโมงหลังซักเสร็จ",
                     )
 
@@ -540,7 +540,7 @@ async def create_booking(
     if payload.water_temp.value not in supported_temps:
         await _rollback_reservation()
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"Water temperature {payload.water_temp.value} is not supported by "
                 f"{locked_machine.get('code')}."
@@ -575,7 +575,7 @@ async def create_booking(
         )
         if pickup_at < wash_end:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="เวลานัดรับผ้าต้องไม่เร็วกว่าเวลาซักเสร็จ",
             )
         auto_hold = (pickup_at - wash_end) > timedelta(
@@ -683,7 +683,7 @@ async def transition_booking_status(
     if payload.target_status == BookingStatus.MOVED_TO_HOLDING:
         if not payload.holding_slot_code:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="holding_slot_code is required when transitioning to MOVED_TO_HOLDING.",
             )
         await holding_service.assign_booking_to_holding_slot(
