@@ -12,6 +12,7 @@ import type {
   BookingTransitionRequest,
   CustomerAuthResponse,
   CustomerLoginRequest,
+  CustomerPreferencesUpdate,
   CustomerRegisterRequest,
   CustomerUserOut,
   CycleSource,
@@ -219,6 +220,15 @@ export function getCurrentCustomer(): Promise<CustomerUserOut> {
   return requestJson<CustomerUserOut>("/api/auth/me");
 }
 
+export function updateCustomerPreferences(
+  payload: CustomerPreferencesUpdate
+): Promise<CustomerUserOut> {
+  return requestJson<CustomerUserOut>("/api/auth/preferences", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function logoutCustomer(): Promise<{ logged_out: boolean }> {
   return requestJson<{ logged_out: boolean }>("/api/auth/logout", {
     method: "POST",
@@ -366,6 +376,13 @@ export function transitionBooking(
     method: "PATCH",
     body: JSON.stringify(payload),
   });
+}
+
+export function ownerCancelBooking(bookingId: string): Promise<BookingOut> {
+  return requestJson<BookingOut>(
+    `/api/bookings/${encodeURIComponent(bookingId)}/owner-cancel`,
+    { method: "POST" }
+  );
 }
 
 export function expireStaleHolds(): Promise<ExpireHoldsResponse> {

@@ -329,3 +329,41 @@ def test_create_booking_endpoint_requires_customer_login() -> None:
         },
     )
     assert resp.status_code == 401
+
+
+def test_patch_booking_endpoint_requires_auth_or_valid_owner_passcode() -> None:
+    from tests.test_phase1_workflows import _FakeDb
+
+    app = create_app()
+    fake_db = _FakeDb()
+    stub_mgr = _HealthyStubDbManager()
+    stub_mgr.redis = None  # type: ignore[attr-defined]
+    app.dependency_overrides[get_db_manager] = lambda: stub_mgr
+    app.dependency_overrides[get_mongo_db] = lambda: fake_db
+
+    client = TestClient(app)
+    booking_id = str(ObjectId())
+
+    # Anonymous caller cannot transition or cancel a booking
+    anon_resp = client.patch(
+        f"/api/bookings/{booking_id}",
+        json={"target_status": "CANCELLED"},
+    )
+    assert anon_resp.status_code == 401
+
+    # Wrong owner passcode header is rejected immediately
+    bad_owner_resp = client.patch(
+        f"/api/bookings/{booking_id}",
+        headers={"X-Owner-Passcode": "wrong-passcode"},
+        json={"target_status": "CANCELLED"},
+    )
+    assert bad_owner_resp.status_code == 401
+
+
+def test_analytics_schemas_use_methodology_notes_fields() -> None:
+    from app.schemas import AnalyticsSummaryOut, TemperatureAnalyticsOut
+
+    assert "methodology_notes" in AnalyticsSummaryOut.model_fields
+    assert "todo_notes" not in AnalyticsSummaryOut.model_fields
+    assert "methodology_note" in TemperatureAnalyticsOut.model_fields
+    assert "todo_note" not in TemperatureAnalyticsOut.model_fields

@@ -179,6 +179,8 @@ class AuditAction(StrEnum):
     TARIFF_SETTINGS_UPDATED = "TARIFF_SETTINGS_UPDATED"
     MAINTENANCE_RECORDED = "MAINTENANCE_RECORDED"
     MACHINE_UPDATED = "MACHINE_UPDATED"
+    BOOKING_OWNER_CANCELLED = "BOOKING_OWNER_CANCELLED"
+    SYSTEM_RECOVERY = "SYSTEM_RECOVERY"
 
 
 class AuditSeverity(StrEnum):
@@ -333,6 +335,12 @@ class CustomerAuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: CustomerUserOut
+
+
+class CustomerPreferencesUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email_notifications_enabled: bool
 
 
 class TestEmailResponse(BaseModel):
@@ -878,14 +886,14 @@ class AnalyticsSummaryOut(BaseModel):
     actual_utility_cost_thb: MoneyDecimal = Decimal("0.00")
     gross_margin_thb: MoneyDecimal = Decimal("0.00")
     pipeline_status: str = "live"
-    todo_notes: list[str]
+    methodology_notes: list[str]
 
 
 class TemperatureAnalyticsOut(BaseModel):
     generated_at: UtcDatetime
     items: list[TemperatureBreakdownItem]
     pipeline_status: str = "live"
-    todo_note: str
+    methodology_note: str
 
 
 class DailyForecastPoint(BaseModel):

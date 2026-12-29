@@ -308,6 +308,8 @@ COLLECTION_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
                     "TARIFF_SETTINGS_UPDATED",
                     "MAINTENANCE_RECORDED",
                     "MACHINE_UPDATED",
+                    "BOOKING_OWNER_CANCELLED",
+                    "SYSTEM_RECOVERY",
                 ]
             },
             "severity": {"enum": ["INFO", "MEDIUM", "HIGH"]},

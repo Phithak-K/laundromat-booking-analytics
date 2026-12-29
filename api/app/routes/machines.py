@@ -174,6 +174,19 @@ async def update_machine(
     if existing_doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Machine not found.")
 
+    if (
+        payload.status is not None
+        and existing_doc.get("status") == MachineStatus.RUNNING.value
+        and payload.status != MachineStatus.RUNNING
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"เครื่อง {existing_doc.get('code')} กำลังทำงานอยู่ (RUNNING) "
+                "กรุณารอจบรอบหรือหยุดรอบซักก่อนเปลี่ยนสถานะ"
+            ),
+        )
+
     updates["updated_at"] = utc_now()
     updated_doc = await db.machines.find_one_and_update(
         {"_id": machine_oid},

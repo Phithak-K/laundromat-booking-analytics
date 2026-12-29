@@ -65,7 +65,9 @@ export type AuditAction =
   | "LOCKER_MANUAL_OVERRIDE"
   | "TARIFF_SETTINGS_UPDATED"
   | "MAINTENANCE_RECORDED"
-  | "MACHINE_UPDATED";
+  | "MACHINE_UPDATED"
+  | "BOOKING_OWNER_CANCELLED"
+  | "SYSTEM_RECOVERY";
 
 export type AuditSeverity = "INFO" | "MEDIUM" | "HIGH";
 
@@ -145,6 +147,10 @@ export interface CustomerAuthResponse {
   access_token: string;
   token_type: string;
   user: CustomerUserOut;
+}
+
+export interface CustomerPreferencesUpdate {
+  email_notifications_enabled: boolean;
 }
 
 export interface TestEmailResponse {
@@ -599,14 +605,14 @@ export interface AnalyticsSummaryOut {
   actual_utility_cost_thb: DecimalString;
   gross_margin_thb: DecimalString;
   pipeline_status: string;
-  todo_notes: string[];
+  methodology_notes: string[];
 }
 
 export interface TemperatureAnalyticsOut {
   generated_at: IsoDateString;
   items: TemperatureBreakdownItem[];
   pipeline_status: string;
-  todo_note: string;
+  methodology_note: string;
 }
 
 export interface DailyForecastPoint {

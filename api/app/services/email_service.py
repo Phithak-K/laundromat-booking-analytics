@@ -15,15 +15,43 @@ from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
+import html
 import logging
 import smtplib
 import ssl
+from typing import Any
+
+from pymongo.asynchronous.database import AsyncDatabase
 
 from app.config import Settings, get_settings
+from app.db import USERS_COLLECTION
 from app.services.settings_service import BANGKOK_TZ
 from app.utils.serializers import ensure_utc
 
 logger = logging.getLogger(__name__)
+
+
+async def should_notify_email(
+    db: AsyncDatabase[dict[str, Any]],
+    to_email: str | None,
+) -> bool:
+    """Return False when recipient is missing or opted out via `users.email_notifications_enabled`."""
+    if not to_email or not to_email.strip():
+        return False
+    normalized = to_email.strip().lower()
+    try:
+        user_doc = await db[USERS_COLLECTION].find_one({"email": normalized})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Email opt-out lookup skipped for %s (%s)", normalized, exc)
+        return True
+    if user_doc is not None and user_doc.get("email_notifications_enabled") is False:
+        return False
+    return True
+
+
+def escape_html(value: object) -> str:
+    """HTML-escape user-supplied or dynamic text before interpolating into email HTML."""
+    return html.escape(str(value), quote=True)
 
 
 def _fmt_bkk(dt: datetime | None) -> str:
@@ -33,7 +61,10 @@ def _fmt_bkk(dt: datetime | None) -> str:
     return local.strftime("%d/%m/%Y %H:%M:%S น. (ICT)")
 
 
-def _build_branded_html(title: str, badge: str, body_lines: list[str], highlight: str | None = None) -> str:
+def build_branded_html(title: str, badge: str, body_lines: list[str], highlight: str | None = None) -> str:
+    """Build SpinFlow branded HTML email; callers must pass pre-escaped values inside `body_lines`."""
+    safe_title = escape_html(title)
+    safe_badge = escape_html(badge)
     rows = "".join(
         f'<p style="margin:0 0 10px 0;color:#cbd5e1;font-size:14px;line-height:1.6;">{line}</p>'
         for line in body_lines
@@ -41,7 +72,7 @@ def _build_branded_html(title: str, badge: str, body_lines: list[str], highlight
     highlight_html = (
         f'<div style="margin:16px 0;padding:14px 18px;border-radius:12px;'
         f'background:#111827;border:1px solid #22d3ee;color:#67e8f9;'
-        f'font-family:monospace;font-size:16px;font-weight:700;text-align:center;">{highlight}</div>'
+        f'font-family:monospace;font-size:16px;font-weight:700;text-align:center;">{escape_html(highlight)}</div>'
         if highlight
         else ""
     )
@@ -51,9 +82,9 @@ def _build_branded_html(title: str, badge: str, body_lines: list[str], highlight
   <div style="max-width:540px;margin:0 auto;background:#111525;border:1px solid #24304a;border-radius:16px;overflow:hidden;">
     <div style="padding:18px 24px;background:linear-gradient(90deg,#0891b2,#4f46e5);">
       <div style="font-size:11px;font-weight:700;letter-spacing:1.2px;color:#e0f2fe;text-transform:uppercase;">
-        SpinFlow Smart Laundromat · {badge}
+        SpinFlow Smart Laundromat · {safe_badge}
       </div>
-      <h1 style="margin:6px 0 0 0;font-size:20px;color:#ffffff;">{title}</h1>
+      <h1 style="margin:6px 0 0 0;font-size:20px;color:#ffffff;">{safe_title}</h1>
     </div>
     <div style="padding:22px 24px;">
       {rows}
@@ -165,8 +196,9 @@ def dispatch_email_background(
 
 def notify_welcome(*, to_email: str, display_name: str) -> None:
     subject = "[SpinFlow] ยินดีต้อนรับสู่ระบบจองคิวซักผ้าอัจฉริยะ"
+    safe_name = escape_html(display_name)
     lines = [
-        f"สวัสดีคุณ <strong>{display_name}</strong>,",
+        f"สวัสดีคุณ <strong>{safe_name}</strong>,",
         "บัญชี SpinFlow Smart Laundromat ของคุณพร้อมใช้งานแล้ว",
         "ทุกครั้งที่คุณจองคิว เริ่มซัก ซักเสร็จ หรือเมื่อผ้าถูกย้ายเข้าช่องพัก (พร้อมรหัส PIN 4 หลัก) ระบบจะแจ้งเตือนมายังอีเมลนี้ทันทีครับ",
     ]
@@ -175,7 +207,7 @@ def notify_welcome(*, to_email: str, display_name: str) -> None:
         to_email=to_email,
         subject=subject,
         plain_text=plain,
-        html_body=_build_branded_html("สมัครสมาชิกสำเร็จ!", "WELCOME", lines, highlight=to_email),
+        html_body=build_branded_html("สมัครสมาชิกสำเร็จ!", "WELCOME", lines, highlight=to_email),
     )
 
 
@@ -194,17 +226,22 @@ def notify_booking_reserved(
     pickup_scheduled_at: datetime | None = None,
     auto_hold_after_wash: bool = False,
 ) -> None:
+    safe_alias = escape_html(customer_alias)
+    safe_machine = escape_html(machine_code)
+    safe_temp = escape_html(water_temp)
+    safe_total = escape_html(total_thb)
+
     if booking_mode == "SCHEDULED" and wash_start_at is not None and wash_end_at is not None:
         start_txt = _fmt_bkk(wash_start_at)
         end_txt = _fmt_bkk(wash_end_at)
         pickup_txt = _fmt_bkk(pickup_scheduled_at or wash_end_at)
         subject = f"[SpinFlow] ยืนยันจองล่วงหน้า {booking_code} — ตู้ {machine_code} ({start_txt})"
         lines = [
-            f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
-            f"ระบบบันทึกคิวจองล่วงหน้าสำหรับตู้ <strong>{machine_code}</strong> (อุณหภูมิ <strong>{water_temp}</strong>) เรียบร้อยแล้ว",
-            f"ช่วงเวลาซัก/อบ: <strong>{start_txt} → {end_txt}</strong>",
-            f"เวลานัดรับผ้า: <strong>{pickup_txt}</strong>",
-            f"ยอดค่าบริการ: <strong>฿{total_thb}</strong> (ไม่มีค่าปรับล่วงเวลา)",
+            f"สวัสดีคุณ <strong>{safe_alias}</strong>,",
+            f"ระบบบันทึกคิวจองล่วงหน้าสำหรับตู้ <strong>{safe_machine}</strong> (อุณหภูมิ <strong>{safe_temp}</strong>) เรียบร้อยแล้ว",
+            f"ช่วงเวลาซัก/อบ: <strong>{escape_html(start_txt)} → {escape_html(end_txt)}</strong>",
+            f"เวลานัดรับผ้า: <strong>{escape_html(pickup_txt)}</strong>",
+            f"ยอดค่าบริการ: <strong>฿{safe_total}</strong> (ไม่มีค่าปรับล่วงเวลา)",
         ]
         if auto_hold_after_wash:
             lines.append(
@@ -218,7 +255,7 @@ def notify_booking_reserved(
             to_email=to_email,
             subject=subject,
             plain_text=plain,
-            html_body=_build_branded_html(
+            html_body=build_branded_html(
                 "ยืนยันคิวจองเวลาล่วงหน้าสำเร็จ!",
                 "SCHEDULED BOOKING",
                 lines,
@@ -230,17 +267,17 @@ def notify_booking_reserved(
     subject = f"[SpinFlow] ยืนยันจองคิว {booking_code} — ตู้ {machine_code} (ล็อก 5 นาที)"
     exp_text = _fmt_bkk(hold_expires_at)
     lines = [
-        f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
-        f"ระบบล็อกเครื่อง <strong>{machine_code}</strong> (อุณหภูมิ <strong>{water_temp}</strong>) ให้คุณเรียบร้อยแล้ว",
-        f"ยอดค่าบริการ: <strong>฿{total_thb}</strong> (ไม่มีค่าปรับล่วงเวลา)",
-        f"กรุณากด <strong>Check-in หน้าร้านก่อน {exp_text}</strong> มิฉะนั้นระบบจะปล่อยคิวอัตโนมัติ",
+        f"สวัสดีคุณ <strong>{safe_alias}</strong>,",
+        f"ระบบล็อกเครื่อง <strong>{safe_machine}</strong> (อุณหภูมิ <strong>{safe_temp}</strong>) ให้คุณเรียบร้อยแล้ว",
+        f"ยอดค่าบริการ: <strong>฿{safe_total}</strong> (ไม่มีค่าปรับล่วงเวลา)",
+        f"กรุณากด <strong>Check-in หน้าร้านก่อน {escape_html(exp_text)}</strong> มิฉะนั้นระบบจะปล่อยคิวอัตโนมัติ",
     ]
     plain = f"จองคิว {booking_code} ตู้ {machine_code} ({water_temp}) ยอด ฿{total_thb} กรุณา Check-in ก่อน {exp_text}"
     dispatch_email_background(
         to_email=to_email,
         subject=subject,
         plain_text=plain,
-        html_body=_build_branded_html(
+        html_body=build_branded_html(
             "จองคิวสำเร็จ — กรุณา Check-in ภายใน 5 นาที",
             "BOOKING RESERVED",
             lines,
@@ -261,9 +298,9 @@ def notify_wash_started(
     subject = f"[SpinFlow] เริ่มทำงานแล้ว — ตู้ {machine_code} ({booking_code})"
     finish_text = _fmt_bkk(estimated_finish_at) if estimated_finish_at else "ตามรอบการทำงานของเครื่อง"
     lines = [
-        f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
-        f"เครื่อง <strong>{machine_code}</strong> (โหมด <strong>{water_temp}</strong>) เริ่มปั่นแล้วครับ",
-        f"เวลาคาดว่าจะเสร็จ: <strong>{finish_text}</strong>",
+        f"สวัสดีคุณ <strong>{escape_html(customer_alias)}</strong>,",
+        f"เครื่อง <strong>{escape_html(machine_code)}</strong> (โหมด <strong>{escape_html(water_temp)}</strong>) เริ่มปั่นแล้วครับ",
+        f"เวลาคาดว่าจะเสร็จ: <strong>{escape_html(finish_text)}</strong>",
         "เมื่อซัก/อบเสร็จ ระบบจะส่งอีเมลแจ้งเตือนอีกครั้งทันทีครับ",
     ]
     plain = f"เครื่อง {machine_code} ({booking_code}) เริ่มทำงานแล้ว คาดว่าจะเสร็จ: {finish_text}"
@@ -271,7 +308,7 @@ def notify_wash_started(
         to_email=to_email,
         subject=subject,
         plain_text=plain,
-        html_body=_build_branded_html(
+        html_body=build_branded_html(
             f"เครื่อง {machine_code} กำลังทำงาน",
             "CYCLE RUNNING",
             lines,
@@ -289,8 +326,8 @@ def notify_wash_completed(
 ) -> None:
     subject = f"[SpinFlow] ซักเสร็จแล้ว! กรุณามารับผ้าที่ตู้ {machine_code} ({booking_code})"
     lines = [
-        f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
-        f"ผ้าของคุณในตู้ <strong>{machine_code}</strong> (ตั๋ว {booking_code}) ซัก/อบเสร็จเรียบร้อยแล้ว!",
+        f"สวัสดีคุณ <strong>{escape_html(customer_alias)}</strong>,",
+        f"ผ้าของคุณในตู้ <strong>{escape_html(machine_code)}</strong> (ตั๋ว {escape_html(booking_code)}) ซัก/อบเสร็จเรียบร้อยแล้ว!",
         "กรุณามารับผ้าและกดเปิดประตูเอาผ้าออกภายใน <strong>Grace Period 15 นาที</strong> (ไม่มีค่าปรับล่วงเวลา)",
         "หากยังไม่สะดวกมารับภายใน 15 นาที พนักงานอาจย้ายผ้าไปพักไว้ในตะกร้า/ตู้ล็อกเกอร์เพื่อคืนเครื่องให้คิวถัดไป และระบบจะส่งแจ้งเตือนตำแหน่งช่องพักให้ทันทีครับ",
     ]
@@ -299,7 +336,7 @@ def notify_wash_completed(
         to_email=to_email,
         subject=subject,
         plain_text=plain,
-        html_body=_build_branded_html(
+        html_body=build_branded_html(
             f"ผ้าในตู้ {machine_code} ซักเสร็จแล้ว!",
             "WASH COMPLETED",
             lines,
@@ -321,8 +358,8 @@ def notify_moved_to_holding(
 ) -> None:
     subject = f"[SpinFlow] ย้ายผ้าจากตู้ {machine_code} ไปที่ช่อง {slot_code} ({slot_type})"
     lines = [
-        f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
-        f"ผ้าจากตู้ <strong>{machine_code}</strong> (ตั๋ว {booking_code}) ถูกย้ายไปพักไว้อย่างปลอดภัยที่ <strong>ช่อง {slot_code} ({slot_type} · {zone})</strong> เพื่อให้ลูกค้าท่านอื่นใช้เครื่องต่อได้ (ไม่มีค่าปรับเพิ่มเติม)",
+        f"สวัสดีคุณ <strong>{escape_html(customer_alias)}</strong>,",
+        f"ผ้าจากตู้ <strong>{escape_html(machine_code)}</strong> (ตั๋ว {escape_html(booking_code)}) ถูกย้ายไปพักไว้อย่างปลอดภัยที่ <strong>ช่อง {escape_html(slot_code)} ({escape_html(slot_type)} · {escape_html(zone)})</strong> เพื่อให้ลูกค้าท่านอื่นใช้เครื่องต่อได้ (ไม่มีค่าปรับเพิ่มเติม)",
     ]
     highlight = f"ช่องพักผ้า: {slot_code} ({slot_type})"
     if slot_type == "LOCKER" and one_time_pin:
@@ -338,7 +375,7 @@ def notify_moved_to_holding(
         to_email=to_email,
         subject=subject,
         plain_text=plain,
-        html_body=_build_branded_html(
+        html_body=build_branded_html(
             f"ผ้าย้ายไปพักที่ช่อง {slot_code} แล้ว",
             "GRACEFUL TURNOVER",
             lines,
@@ -357,16 +394,16 @@ def notify_pickup_completed(
 ) -> None:
     subject = f"[SpinFlow] ขอบคุณที่ใช้บริการ — ปิดงาน {booking_code} เรียบร้อย"
     lines = [
-        f"สวัสดีคุณ <strong>{customer_alias}</strong>,",
-        f"ระบบบันทึกการรับผ้าคืนจากเครื่อง <strong>{machine_code}</strong> (ตั๋ว {booking_code}) เสร็จสมบูรณ์แล้ว",
-        f"ยอดค่าบริการรวม: <strong>฿{total_thb}</strong> — ขอบคุณที่ใช้บริการ SpinFlow Smart Laundromat ครับ!",
+        f"สวัสดีคุณ <strong>{escape_html(customer_alias)}</strong>,",
+        f"ระบบบันทึกการรับผ้าคืนจากเครื่อง <strong>{escape_html(machine_code)}</strong> (ตั๋ว {escape_html(booking_code)}) เสร็จสมบูรณ์แล้ว",
+        f"ยอดค่าบริการรวม: <strong>฿{escape_html(total_thb)}</strong> — ขอบคุณที่ใช้บริการ SpinFlow Smart Laundromat ครับ!",
     ]
     plain = f"ปิดงาน {booking_code} ตู้ {machine_code} เรียบร้อย ยอดรวม ฿{total_thb} ขอบคุณที่ใช้บริการ SpinFlow"
     dispatch_email_background(
         to_email=to_email,
         subject=subject,
         plain_text=plain,
-        html_body=_build_branded_html(
+        html_body=build_branded_html(
             "รับผ้าคืนเรียบร้อยแล้ว",
             "COMPLETED",
             lines,

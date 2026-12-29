@@ -25,6 +25,7 @@ from app.db import DatabaseManager, USERS_COLLECTION, get_db_manager, get_mongo_
 from app.schemas import (
     CustomerAuthResponse,
     CustomerLoginRequest,
+    CustomerPreferencesUpdate,
     CustomerRegisterRequest,
     CustomerUserOut,
 )
@@ -40,6 +41,54 @@ from app.utils.serializers import (
 logger = logging.getLogger(__name__)
 
 _PASSWORD_ITERATIONS = 120_000
+LOGIN_MAX_FAILED_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 300
+
+
+def login_rate_limit_key(email: str) -> str:
+    """Return Redis counter key tracking failed customer login attempts per email."""
+    return f"ratelimit:auth_login:{email.strip().lower()}"
+
+
+async def _check_login_rate_limit(redis_client: aioredis.Redis | None, email: str) -> None:
+    if redis_client is None:
+        return
+    key = login_rate_limit_key(email)
+    try:
+        raw_count = await redis_client.get(key)
+        if raw_count is not None and int(raw_count) >= LOGIN_MAX_FAILED_ATTEMPTS:
+            ttl = await redis_client.ttl(key)
+            retry_after = int(ttl) if isinstance(ttl, int) and ttl > 0 else LOGIN_LOCKOUT_SECONDS
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"พยายามเข้าสู่ระบบผิดเกินกำหนด กรุณารอ {retry_after} วินาทีแล้วลองใหม่อีกครั้ง",
+                headers={"Retry-After": str(retry_after)},
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Redis login rate-limit check skipped for %s (%s)", email, exc)
+
+
+async def _record_failed_login_attempt(redis_client: aioredis.Redis | None, email: str) -> None:
+    if redis_client is None:
+        return
+    key = login_rate_limit_key(email)
+    try:
+        count = int(await redis_client.incr(key))
+        if count == 1:
+            await redis_client.expire(key, LOGIN_LOCKOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Redis login rate-limit increment skipped for %s (%s)", email, exc)
+
+
+async def _clear_login_rate_limit(redis_client: aioredis.Redis | None, email: str) -> None:
+    if redis_client is None:
+        return
+    try:
+        await redis_client.delete(login_rate_limit_key(email))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Redis login rate-limit cleanup skipped for %s (%s)", email, exc)
 
 
 def hash_password(password: str) -> str:
@@ -192,12 +241,17 @@ async def login_customer(
     settings: Settings | None = None,
 ) -> CustomerAuthResponse:
     cfg = settings or get_settings()
+    await _check_login_rate_limit(redis_client, payload.email)
+
     user_doc = await db[USERS_COLLECTION].find_one({"email": payload.email})
     if user_doc is None or not verify_password(payload.password, user_doc.get("password_hash")):
+        await _record_failed_login_attempt(redis_client, payload.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="อีเมลหรือรหัสผ่านไม่ถูกต้อง",
         )
+
+    await _clear_login_rate_limit(redis_client, payload.email)
 
     user_id = object_id_to_str(user_doc["_id"])
     token, jti, _ = create_access_token(
@@ -214,6 +268,31 @@ async def login_customer(
             logger.warning("Failed to persist Redis auth session: %s", exc)
 
     return CustomerAuthResponse(access_token=token, user=_to_user_out(user_doc))
+
+
+async def update_customer_preferences(
+    db: AsyncDatabase[dict[str, Any]],
+    user_id: str,
+    payload: CustomerPreferencesUpdate,
+) -> CustomerUserOut:
+    """Persist customer notification preferences (e.g. email_notifications_enabled)."""
+    user_oid = str_to_object_id(user_id)
+    now = utc_now()
+    await db[USERS_COLLECTION].update_one(
+        {"_id": user_oid},
+        {
+            "$set": prepare_mongo_doc(
+                {
+                    "email_notifications_enabled": payload.email_notifications_enabled,
+                    "updated_at": now,
+                }
+            )
+        },
+    )
+    updated_doc = await db[USERS_COLLECTION].find_one({"_id": user_oid})
+    if updated_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer account not found.")
+    return _to_user_out(updated_doc)
 
 
 async def logout_customer(

@@ -9,6 +9,7 @@ import { LiveClockBadge } from "@/components/LiveClockBadge";
 import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
 import { MetricCard } from "@/components/MetricCard";
 import { ShopFloorBay } from "@/components/ShopFloorBay";
+import { ActiveBookingsPanel } from "@/components/owner/ActiveBookingsPanel";
 import { AuditTrailPanel } from "@/components/owner/AuditTrailPanel";
 import { ExportReportBar } from "@/components/owner/ExportReportBar";
 import { ForecastSection } from "@/components/owner/ForecastSection";
@@ -23,6 +24,8 @@ import { TemperatureMarginChart } from "@/components/owner/TemperatureMarginChar
 import {
   ApiError,
   assignHoldingSlot,
+  createHoldingSlot,
+  createMachine,
   downloadAnalyticsCsv,
   getAnalyticsForecast,
   getAnalyticsSummary,
@@ -35,11 +38,13 @@ import {
   listHoldingSlots,
   listMachines,
   listMaintenanceLogs,
+  ownerCancelBooking,
   recordMachineMaintenance,
   releaseHoldingSlot,
   seedHistoricalDemo,
   setStoredOwnerPasscode,
   unloadMachine,
+  updateMachine,
   updateStoreSettings,
 } from "@/lib/api";
 import type { CsvReportKind } from "@/lib/api";
@@ -52,8 +57,11 @@ import type {
   BookingOut,
   CycleSource,
   ElectricityRateMode,
+  HoldingSlotCreate,
   HoldingSlotOut,
+  MachineCreate,
   MachineOut,
+  MachineStatus,
   MachineUsageSummaryOut,
   MaintenanceLogOut,
   MaintenanceRecordCreate,
@@ -87,6 +95,7 @@ export default function OwnerDashboardPage() {
   >({});
   const [holdingSlots, setHoldingSlots] = useState<HoldingSlotOut[]>([]);
   const [completedBookings, setCompletedBookings] = useState<BookingOut[]>([]);
+  const [activeBookings, setActiveBookings] = useState<BookingOut[]>([]);
   const [selectedSlotByBooking, setSelectedSlotByBooking] = useState<Record<string, string>>({});
   const [issuedPin, setIssuedPin] = useState<IssuedPinNotice | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -117,7 +126,7 @@ export default function OwnerDashboardPage() {
         authRes,
         machinesRes,
         slotsRes,
-        washDoneRes,
+        recentBookingsRes,
         maintenanceLogsRes,
         auditLogsRes,
       ] = await Promise.all([
@@ -129,7 +138,7 @@ export default function OwnerDashboardPage() {
         getOwnerAuthStatus(),
         listMachines(),
         listHoldingSlots(),
-        listBookings({ status: "WASH_COMPLETED", limit: 20 }),
+        listBookings({ limit: 40 }),
         listMaintenanceLogs({ limit: 30 }),
         listAuditLogs({ limit: 40 }),
       ]);
@@ -151,7 +160,10 @@ export default function OwnerDashboardPage() {
       }
       setMachines(machinesRes);
       setHoldingSlots(slotsRes);
-      setCompletedBookings(washDoneRes);
+      setCompletedBookings(recentBookingsRes.filter((b) => b.status === "WASH_COMPLETED"));
+      setActiveBookings(
+        recentBookingsRes.filter((b) => b.status === "RESERVED" || b.status === "CHECKED_IN")
+      );
       setMaintenanceLogs(maintenanceLogsRes);
       setAuditLogs(auditLogsRes);
     } catch (err: unknown) {
@@ -393,6 +405,104 @@ export default function OwnerDashboardPage() {
     }
   }
 
+  async function handleToggleMachineStatus(machine: MachineOut, nextStatus: MachineStatus) {
+    setBusyKey(`status-${machine.id}`);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const updated = await updateMachine(machine.id, { status: nextStatus });
+      setActionMessage(
+        nextStatus === "MAINTENANCE"
+          ? `ปิดเครื่อง ${updated.code} เข้าสู่โหมด MAINTENANCE ชั่วคราวแล้ว (ลง Audit Trail แล้ว)`
+          : `เปิดใช้งานเครื่อง ${updated.code} กลับสู่สถานะ AVAILABLE เรียบร้อย`
+      );
+      await loadDashboard(true);
+    } catch (err: unknown) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to update machine status"
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleCreateMachine(payload: MachineCreate): Promise<boolean> {
+    setBusyKey("create-machine");
+    setError(null);
+    setActionMessage(null);
+    try {
+      const created = await createMachine(payload);
+      setActionMessage(
+        `เพิ่มเครื่องใหม่ ${created.code} (${created.machine_type} ${created.capacity_kg} kg) สำเร็จแล้ว`
+      );
+      await loadDashboard(true);
+      return true;
+    } catch (err: unknown) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to create machine"
+      );
+      return false;
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleCreateHoldingSlot(payload: HoldingSlotCreate): Promise<boolean> {
+    setBusyKey("create-slot");
+    setError(null);
+    setActionMessage(null);
+    try {
+      const created = await createHoldingSlot(payload);
+      setActionMessage(
+        `เพิ่มช่องพักผ้า ${created.slot_code} (${created.slot_type} · ${created.zone}) สำเร็จแล้ว`
+      );
+      await loadDashboard(true);
+      return true;
+    } catch (err: unknown) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to create holding slot"
+      );
+      return false;
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleOwnerCancelBooking(booking: BookingOut) {
+    setBusyKey(`cancel-${booking.id}`);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const cancelled = await ownerCancelBooking(booking.id);
+      setActionMessage(
+        `ยกเลิกคิวจอง ${cancelled.booking_code} (ตู้ ${cancelled.machine_code}) และบันทึก Audit Trail เรียบร้อยแล้ว`
+      );
+      await loadDashboard(true);
+    } catch (err: unknown) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to cancel booking"
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   return (
     <AppShell
       title="Owner Operations & NoSQL Analytics"
@@ -565,6 +675,7 @@ export default function OwnerDashboardPage() {
               <GracefulTurnoverQueue
                 completedBookings={completedBookings}
                 emptySlots={emptySlots}
+                gracePeriodMinutes={storeSettings?.holding_grace_period_minutes ?? 15}
                 selectedSlotByBooking={selectedSlotByBooking}
                 busyKey={busyKey}
                 onSelectSlot={(bookingId, slotCode) =>
@@ -573,17 +684,28 @@ export default function OwnerDashboardPage() {
                 onMoveToHolding={(booking) => void handleMoveToHolding(booking)}
               />
 
+              <ActiveBookingsPanel
+                activeBookings={activeBookings}
+                busyKey={busyKey}
+                onCancelBooking={(booking) => void handleOwnerCancelBooking(booking)}
+              />
+
               <div className="grid gap-6 lg:grid-cols-3">
                 <MachineFleetTable
                   machines={machines}
                   busyKey={busyKey}
                   onUnloadMachine={(machine) => void handleUnloadOwnerMachine(machine)}
                   onSelectForMaintenance={(machine) => handleJumpToMaintenance(machine.id)}
+                  onToggleMachineStatus={(machine, nextStatus) =>
+                    void handleToggleMachineStatus(machine, nextStatus)
+                  }
+                  onCreateMachine={handleCreateMachine}
                 />
                 <HoldingQueuePanel
                   holdingSlots={holdingSlots}
                   busyKey={busyKey}
                   onReleaseSlot={(slot, override) => void handleReleaseSlot(slot, override)}
+                  onCreateSlot={handleCreateHoldingSlot}
                 />
               </div>
 

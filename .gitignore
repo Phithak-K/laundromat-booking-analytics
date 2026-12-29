@@ -31,3 +31,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+/screenshots/
+*.pptx
+SPINFLOW_RESUME_INTERVIEW_FACT_CHECK.md

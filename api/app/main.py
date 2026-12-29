@@ -26,6 +26,10 @@ from app.routes import (
     weather,
 )
 from app.seed import seed_initial_data
+from app.services.lifecycle_service import (
+    BackgroundHoldSweeper,
+    recover_interrupted_running_machines,
+)
 from app.services.simulator_service import SimulatorCycleManager
 from app.services.ws_manager import WebSocketManager
 
@@ -41,25 +45,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db_manager = DatabaseManager(settings)
     ws_manager = WebSocketManager()
     cycle_manager = SimulatorCycleManager()
+    hold_sweeper = BackgroundHoldSweeper(interval_seconds=settings.hold_sweep_interval_seconds)
 
     app.state.db_manager = db_manager
     app.state.ws_manager = ws_manager
     app.state.cycle_manager = cycle_manager
+    app.state.hold_sweeper = hold_sweeper
 
     await db_manager.connect()
 
-    if settings.auto_seed_on_startup and db_manager.db is not None:
+    if db_manager.db is not None:
         mongo_ok, _, is_primary, _ = await db_manager.check_mongo_health()
         if mongo_ok and is_primary:
-            await seed_initial_data(db_manager.db)
+            if settings.auto_seed_on_startup:
+                await seed_initial_data(db_manager.db)
+            await recover_interrupted_running_machines(db_manager.db, db_manager.redis)
+            await hold_sweeper.start(db_manager.db, db_manager.redis)
         else:
-            logger.info("Skipping startup seed because MongoDB primary is not ready.")
+            logger.info("Skipping startup seed/recovery because MongoDB primary is not ready.")
 
     await ws_manager.start_change_stream_watcher(db_manager.db)
 
     try:
         yield
     finally:
+        await hold_sweeper.stop()
         await cycle_manager.stop_all()
         await ws_manager.stop_change_stream_watcher()
         await db_manager.close()

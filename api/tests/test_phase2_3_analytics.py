@@ -11,7 +11,6 @@ from decimal import Decimal
 import io
 from typing import Any
 
-from bson import ObjectId
 from fastapi import HTTPException
 import pytest
 

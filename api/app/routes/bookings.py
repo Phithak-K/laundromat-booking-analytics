@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.config import Settings, get_settings
 from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
+    AuditAction,
+    AuditSeverity,
     BookingCreate,
     BookingOut,
     BookingStatus,
@@ -17,8 +19,9 @@ from app.schemas import (
     CustomerUserOut,
     ExpireHoldsResponse,
 )
-from app.services import booking_service
+from app.services import audit_service, booking_service
 from app.services.auth_service import get_optional_customer_user, require_customer_user
+from app.utils.owner_auth import is_owner_request, require_owner_access
 
 router = APIRouter(prefix="/api/bookings", tags=["bookings"])
 
@@ -83,20 +86,75 @@ async def expire_stale_holds(
 @router.patch(
     "/{booking_id}",
     response_model=BookingOut,
-    summary="Transition booking status according to finite-state contract",
+    summary="Transition booking status according to finite-state contract (booking owner or shop owner)",
 )
 async def transition_booking(
     booking_id: str,
     payload: BookingTransitionRequest,
+    request: Request,
+    current_user: CustomerUserOut | None = Depends(get_optional_customer_user),
     db_manager: DatabaseManager = Depends(get_db_manager),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> BookingOut:
+    owner_authorized = is_owner_request(request)
+    if not owner_authorized and current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required: sign in as the booking owner or provide a valid X-Owner-Passcode header.",
+        )
     try:
         return await booking_service.transition_booking_status(
             db,
             db_manager.redis,
             booking_id,
             payload,
+            actor_user_id=current_user.id if current_user is not None else None,
+            is_owner=owner_authorized,
+            enforce_actor_check=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/{booking_id}/owner-cancel",
+    response_model=BookingOut,
+    dependencies=[Depends(require_owner_access)],
+    summary="Cancel an active RESERVED or CHECKED_IN booking from /owner with audit logging",
+)
+async def owner_cancel_booking(
+    booking_id: str,
+    db_manager: DatabaseManager = Depends(get_db_manager),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> BookingOut:
+    try:
+        cancelled = await booking_service.transition_booking_status(
+            db,
+            db_manager.redis,
+            booking_id,
+            BookingTransitionRequest(target_status=BookingStatus.CANCELLED),
+            is_owner=True,
+            enforce_actor_check=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    await audit_service.record_audit_log(
+        db,
+        action=AuditAction.BOOKING_OWNER_CANCELLED,
+        severity=AuditSeverity.MEDIUM,
+        actor="OWNER",
+        target_type="booking",
+        target_id=cancelled.booking_code,
+        summary=(
+            f"เจ้าของร้านยกเลิกคิวจอง {cancelled.booking_code} "
+            f"(ตู้ {cancelled.machine_code} · ลูกค้า {cancelled.customer_alias})"
+        ),
+        changes={
+            "machine_code": cancelled.machine_code,
+            "customer_alias": cancelled.customer_alias,
+            "booking_mode": cancelled.booking_mode.value,
+            "status": "CANCELLED",
+        },
+    )
+    return cancelled

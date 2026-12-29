@@ -7,12 +7,13 @@ import { AppShell } from "@/components/AppShell";
 import { BookingTicketCard } from "@/components/BookingTicketCard";
 import { CustomerAuthGate } from "@/components/CustomerAuthGate";
 import { EmptyState } from "@/components/EmptyState";
-import { LiveWeatherBadge } from "@/components/LiveWeatherBadge";
+import { getDefaultScheduleInputs } from "@/components/ScheduleBookingFields";
+import { BookingCreateForm } from "@/components/book/BookingCreateForm";
 import {
-  ScheduleBookingFields,
-  getDefaultScheduleInputs,
-} from "@/components/ScheduleBookingFields";
-import { ShopFloorBay } from "@/components/ShopFloorBay";
+  BookingMachinePicker,
+  type MachineFilter,
+} from "@/components/book/BookingMachinePicker";
+import { CustomerSessionBar } from "@/components/book/CustomerSessionBar";
 import {
   ApiError,
   createBooking,
@@ -30,6 +31,7 @@ import {
   startMultiCycles,
   transitionBooking,
   unloadMachine,
+  updateCustomerPreferences,
 } from "@/lib/api";
 import {
   formatClockTime,
@@ -50,24 +52,16 @@ import type {
   HoldingSlotOut,
   MachineOut,
   MachineScheduleSlotOut,
-  MachineType,
   PaymentMethod,
   TelemetryRecordOut,
   WaterTemperature,
 } from "@/types/domain";
 
-type MachineFilter = "ALL" | MachineType;
-
-const TEMP_BUTTON_ACTIVE: Record<WaterTemperature, string> = {
-  COLD: "border-cyan-400/50 bg-cyan-500/20 text-cyan-100",
-  WARM: "border-amber-400/50 bg-amber-500/20 text-amber-100",
-  HOT: "border-rose-400/50 bg-rose-500/20 text-rose-100",
-};
-
 export default function CustomerBookPage() {
   const [currentUser, setCurrentUser] = useState<CustomerUserOut | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [testingEmail, setTestingEmail] = useState<boolean>(false);
+  const [togglingEmailPref, setTogglingEmailPref] = useState<boolean>(false);
   const [machines, setMachines] = useState<MachineOut[]>([]);
   const [bookings, setBookings] = useState<BookingOut[]>([]);
   const [holdingSlots, setHoldingSlots] = useState<HoldingSlotOut[]>([]);
@@ -278,17 +272,6 @@ export default function CustomerBookPage() {
     [machines, selectedMachineId, handleSelectMachine]
   );
 
-  // Display-only preview matching backend Decimal pricing rules
-  const previewBase = selectedMachine ? parseDecimalDisplay(selectedMachine.pricing.base_price_thb) : 0;
-  const previewSurcharge = selectedMachine
-    ? waterTemp === "HOT"
-      ? parseDecimalDisplay(selectedMachine.pricing.hot_surcharge_thb)
-      : waterTemp === "WARM"
-        ? parseDecimalDisplay(selectedMachine.pricing.warm_surcharge_thb)
-        : 0
-    : 0;
-  const previewTotal = (previewBase + previewSurcharge).toFixed(2);
-
   async function handleLogout() {
     try {
       await logoutCustomer();
@@ -317,6 +300,33 @@ export default function CustomerBookPage() {
       setError(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : "Failed to send test email");
     } finally {
       setTestingEmail(false);
+    }
+  }
+
+  async function handleToggleEmailNotifications(nextEnabled: boolean) {
+    setTogglingEmailPref(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const updated = await updateCustomerPreferences({
+        email_notifications_enabled: nextEnabled,
+      });
+      setCurrentUser(updated);
+      setFeedback(
+        updated.email_notifications_enabled
+          ? `เปิดรับแจ้งเตือนอีเมลไปยัง ${updated.email} แล้ว`
+          : "ปิดการแจ้งเตือนอีเมลชั่วคราวเรียบร้อยแล้ว (เปิดกลับมาได้ตลอดเวลา)"
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : "Failed to update email preference"
+      );
+    } finally {
+      setTogglingEmailPref(false);
     }
   }
 
@@ -520,40 +530,14 @@ export default function CustomerBookPage() {
         />
       ) : (
         <div className="space-y-6">
-          {/* Live Weather & Signed-In Customer Status */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <LiveWeatherBadge />
-            {currentUser ? (
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                className="rounded-xl border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-rose-400/35 hover:text-rose-200"
-              >
-                ออกจากระบบ
-              </button>
-            ) : null}
-          </div>
-
-          {currentUser ? (
-            <div className="sf-glass flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-3 text-xs">
-              <div className="min-w-0">
-                <p className="font-semibold text-white truncate">
-                  สวัสดีคุณ {currentUser.display_name}
-                </p>
-                <p className="text-[11px] text-emerald-300 truncate">
-                  แจ้งเตือนอีเมลเปิดอยู่ ✓ · {currentUser.email}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={testingEmail}
-                onClick={() => void handleSendTestEmail()}
-                className="shrink-0 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-100 transition hover:bg-cyan-500/25 disabled:opacity-50"
-              >
-                {testingEmail ? "กำลังส่ง..." : "ทดสอบส่งเมล"}
-              </button>
-            </div>
-          ) : null}
+          <CustomerSessionBar
+            currentUser={currentUser}
+            testingEmail={testingEmail}
+            togglingEmailPref={togglingEmailPref}
+            onLogout={() => void handleLogout()}
+            onSendTestEmail={() => void handleSendTestEmail()}
+            onToggleEmailNotifications={(next) => void handleToggleEmailNotifications(next)}
+          />
 
           {error ? (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/12 px-4 py-3 text-xs text-rose-200">
@@ -567,115 +551,19 @@ export default function CustomerBookPage() {
             </div>
           ) : null}
 
-          {/* Booking Mode Selector (Immediate vs Scheduled with Separate Pickup) */}
-          <section className="sf-glass rounded-2xl p-2">
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => handleChangeBookingMode("IMMEDIATE")}
-                className={`rounded-xl px-3 py-2.5 text-left transition ${
-                  bookingMode === "IMMEDIATE"
-                    ? "border border-cyan-400/45 bg-cyan-500/18 text-white shadow-xs"
-                    : "border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                }`}
-              >
-                <p className="text-xs font-bold">จองใช้ทันที</p>
-                <p className="mt-0.5 text-[10px] opacity-80">ล็อกเครื่องว่าง 5 นาที (Redis TTL)</p>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleChangeBookingMode("SCHEDULED")}
-                className={`rounded-xl px-3 py-2.5 text-left transition ${
-                  bookingMode === "SCHEDULED"
-                    ? "border border-indigo-400/50 bg-indigo-500/20 text-white shadow-xs"
-                    : "border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                }`}
-              >
-                <p className="text-xs font-bold">จองล่วงหน้า + แยกเวลารับ</p>
-                <p className="mt-0.5 text-[10px] opacity-80">เลือกเวลาซัก &amp; นัดรับทีหลังได้</p>
-              </button>
-            </div>
-          </section>
-
-          {/* Machine List + Type Filter */}
-          <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold text-white">
-                  {bookingMode === "SCHEDULED"
-                    ? "1. เลือกตู้ที่ต้องการจองล่วงหน้า"
-                    : "1. เลือกเครื่องที่ว่าง"}
-                </h2>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${
-                    wsStatus === "connected"
-                      ? "bg-emerald-500/12 text-emerald-300 ring-emerald-400/30"
-                      : "bg-white/[0.05] text-slate-400 ring-white/10"
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      wsStatus === "connected" ? "bg-emerald-400 sf-led-blinking" : "bg-slate-500"
-                    }`}
-                  />
-                  {wsStatus === "connected" ? "Live WS" : "Offline"}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void loadData()}
-                className="text-xs font-semibold text-cyan-300 transition hover:text-cyan-200"
-              >
-                รีเฟรช
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] p-1">
-              {(
-                [
-                  { value: "ALL", label: "ทั้งหมด" },
-                  { value: "WASHER", label: "เครื่องซัก" },
-                  { value: "DRYER", label: "เครื่องอบ" },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.value}
-                  type="button"
-                  onClick={() => setFilterType(tab.value)}
-                  className={`rounded-lg py-2 text-xs font-semibold transition ${
-                    filterType === tab.value
-                      ? "bg-white/12 text-white shadow-xs"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            {bookingMode === "SCHEDULED" ? (
-              <p className="text-[11px] text-indigo-200/85">
-                โหมดจองล่วงหน้า: เลือกได้ทุกตู้ที่เปิดให้บริการ (แม้กำลังปั่นอยู่ตอนนี้) ระบบจะเช็กกันช่วงเวลาซ้อนทับให้อัตโนมัติ
-              </p>
-            ) : null}
-
-            {visibleMachines.length === 0 ? (
-              <EmptyState
-                title="ไม่พบเครื่องในหมวดนี้"
-                description="ลองเลือกแท็บทั้งหมด หรือเพิ่มเครื่องใหม่ผ่าน POST /api/machines"
-              />
-            ) : (
-              <ShopFloorBay
-                machines={machines}
-                filterType={filterType}
-                selectedMachineId={selectedMachineId}
-                selectableOnlyAvailable={bookingMode === "IMMEDIATE"}
-                compactLayout
-                telemetryByMachine={liveTelemetryByMachine}
-                onSelectMachine={handleSelectMachine}
-              />
-            )}
-          </section>
+          <BookingMachinePicker
+            machines={machines}
+            visibleMachines={visibleMachines}
+            filterType={filterType}
+            bookingMode={bookingMode}
+            selectedMachineId={selectedMachineId}
+            wsStatus={wsStatus}
+            liveTelemetryByMachine={liveTelemetryByMachine}
+            onChangeBookingMode={handleChangeBookingMode}
+            onChangeFilterType={setFilterType}
+            onSelectMachine={handleSelectMachine}
+            onRefresh={() => void loadData()}
+          />
 
           {/* Require Customer Login before Booking & Ticket Control */}
           {!currentUser ? (
@@ -690,115 +578,23 @@ export default function CustomerBookPage() {
             />
           ) : (
             <>
-              {/* Booking Form with Live Price Preview */}
-              <form
-                onSubmit={(e) => void handleSubmit(e)}
-                className="sf-glass-elevated space-y-4 rounded-2xl p-4"
-              >
-                <h2 className="text-sm font-bold text-white">
-                  {bookingMode === "SCHEDULED"
-                    ? "2. กำหนดเวลาซัก & เวลานัดรับผ้า (กันคิวซ้อนอัตโนมัติ)"
-                    : "2. ยืนยันการจอง (ล็อกคิว 5 นาที + แจ้งเตือนเมล)"}
-                </h2>
-
-            <div>
-              <label htmlFor="customer-alias" className="block text-xs font-semibold text-slate-300">
-                ชื่อเล่น / ข้อมูลอ้างอิง
-              </label>
-              <input
-                id="customer-alias"
-                type="text"
-                required
-                minLength={2}
-                maxLength={60}
-                value={customerAlias}
-                onChange={(e) => setCustomerAlias(e.target.value)}
-                placeholder="เช่น คุณมิ้นท์"
-                className="sf-input mt-1.5 w-full rounded-xl px-3.5 py-2.5 text-sm"
-              />
-            </div>
-
-            <div>
-              <span className="block text-xs font-semibold text-slate-300">อุณหภูมิน้ำ</span>
-              <div className="mt-1.5 grid grid-cols-3 gap-2">
-                {(["COLD", "WARM", "HOT"] as WaterTemperature[]).map((temp) => {
-                  const supported = selectedMachine
-                    ? selectedMachine.supported_temps.includes(temp)
-                    : true;
-                  const active = waterTemp === temp;
-                  const surchargeText =
-                    selectedMachine && temp === "WARM"
-                      ? `+${formatThb(selectedMachine.pricing.warm_surcharge_thb)}`
-                      : selectedMachine && temp === "HOT"
-                        ? `+${formatThb(selectedMachine.pricing.hot_surcharge_thb)}`
-                        : "ปกติ";
-                  return (
-                    <button
-                      key={temp}
-                      type="button"
-                      disabled={!supported}
-                      onClick={() => setWaterTemp(temp)}
-                      className={`rounded-xl border px-2 py-2.5 text-xs font-semibold transition ${
-                        active
-                          ? TEMP_BUTTON_ACTIVE[temp]
-                          : supported
-                            ? "border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/25 hover:bg-white/[0.07]"
-                            : "cursor-not-allowed border-white/[0.05] bg-white/[0.015] text-slate-600"
-                      }`}
-                    >
-                      <div>{temp}</div>
-                      <div className="mt-0.5 text-[10px] tabular-nums opacity-80">
-                        {supported ? surchargeText : "ไม่รองรับ"}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {bookingMode === "SCHEDULED" ? (
-              <ScheduleBookingFields
-                machine={selectedMachine}
+              <BookingCreateForm
+                bookingMode={bookingMode}
+                selectedMachine={selectedMachine}
+                selectedMachineId={selectedMachineId}
+                customerAlias={customerAlias}
+                waterTemp={waterTemp}
                 scheduleSlots={scheduleSlots}
                 loadingSchedule={loadingSchedule}
                 washStartLocal={washStartLocal}
                 pickupLocal={pickupLocal}
+                submitting={submitting}
+                onChangeCustomerAlias={setCustomerAlias}
+                onChangeWaterTemp={setWaterTemp}
                 onChangeWashStartLocal={setWashStartLocal}
                 onChangePickupLocal={setPickupLocal}
+                onSubmit={(e) => void handleSubmit(e)}
               />
-            ) : null}
-
-            {selectedMachine ? (
-              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 text-xs tabular-nums">
-                <div className="flex justify-between text-slate-400">
-                  <span>ค่าบริการฐาน ({selectedMachine.code})</span>
-                  <span className="text-slate-200">
-                    {formatThb(selectedMachine.pricing.base_price_thb)}
-                  </span>
-                </div>
-                <div className="mt-1.5 flex justify-between text-slate-400">
-                  <span>ส่วนต่างอุณหภูมิน้ำ ({waterTemp})</span>
-                  <span className="text-slate-200">{formatThb(previewSurcharge.toFixed(2))}</span>
-                </div>
-                <div className="mt-2.5 flex justify-between border-t border-white/10 pt-2.5 text-sm font-bold text-white">
-                  <span>ยอดรวมสุทธิ (ไม่มีค่าปรับล่วงเวลา)</span>
-                  <span className="text-cyan-300">{formatThb(previewTotal)}</span>
-                </div>
-              </div>
-            ) : null}
-
-            <button
-              type="submit"
-              disabled={submitting || !selectedMachineId || !customerAlias.trim()}
-              className="w-full rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 px-4 py-3 text-sm font-semibold text-white shadow-[0_8px_24px_-6px_rgba(34,211,238,0.55)] transition hover:from-cyan-400 hover:to-indigo-400 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {submitting
-                ? "กำลังตรวจสอบคิวซ้อน & บันทึกลง MongoDB..."
-                : bookingMode === "SCHEDULED"
-                  ? "ยืนยันจองเวลาล่วงหน้า + แยกเวลารับผ้า"
-                  : "จองคิว (ล็อกเครื่อง 5 นาที)"}
-            </button>
-          </form>
 
           {/* Booking Tickets with Interactive Actions */}
           <section className="space-y-3">

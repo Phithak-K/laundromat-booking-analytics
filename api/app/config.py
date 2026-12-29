@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3001,http://127.0.0.1:3001"
     auto_seed_on_startup: bool = True
     hold_ttl_seconds: int = 300
+    hold_sweep_interval_seconds: int = 15
     holding_grace_period_minutes: int = 15
     owner_passcode: str = "1234"
     enforce_owner_auth: bool = False

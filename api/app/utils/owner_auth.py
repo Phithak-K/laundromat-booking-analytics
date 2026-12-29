@@ -26,6 +26,23 @@ def verify_owner_passcode(provided: str | None, expected: str) -> bool:
     return hmac.compare_digest(provided.strip().encode("utf-8"), expected.strip().encode("utf-8"))
 
 
+def is_owner_request(request: Request) -> bool:
+    """Return True when the caller supplied a valid `X-Owner-Passcode` header.
+
+    Raises HTTP 401 if an explicit `X-Owner-Passcode` header is present but invalid.
+    """
+    settings = get_settings()
+    provided = request.headers.get(OWNER_PASSCODE_HEADER)
+    if provided is None:
+        return False
+    if not verify_owner_passcode(provided, settings.owner_passcode):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid X-Owner-Passcode header.",
+        )
+    return True
+
+
 async def require_owner_access(request: Request) -> None:
     """FastAPI dependency guarding owner-privileged endpoints."""
     settings = get_settings()

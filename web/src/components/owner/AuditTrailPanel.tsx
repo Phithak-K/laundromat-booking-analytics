@@ -22,6 +22,14 @@ const ACTION_META: Record<AuditAction, { label: string; badgeClass: string }> = 
     label: "แก้ไขข้อมูลเครื่อง",
     badgeClass: "bg-cyan-500/15 text-cyan-200 ring-cyan-400/35",
   },
+  BOOKING_OWNER_CANCELLED: {
+    label: "เจ้าของร้านยกเลิกคิวจอง",
+    badgeClass: "bg-orange-500/15 text-orange-200 ring-orange-400/35",
+  },
+  SYSTEM_RECOVERY: {
+    label: "กู้คืนระบบอัตโนมัติ (Crash Recovery)",
+    badgeClass: "bg-violet-500/15 text-violet-200 ring-violet-400/40",
+  },
 };
 
 const SEVERITY_BADGE: Record<AuditSeverity, string> = {

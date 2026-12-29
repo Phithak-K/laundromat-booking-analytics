@@ -69,7 +69,7 @@ export function TemperatureMarginChart({ tempAnalytics }: TemperatureMarginChart
               </div>
             );
           })}
-          <p className="pt-1 text-xs text-slate-400">{tempAnalytics.todo_note}</p>
+          <p className="pt-1 text-xs text-slate-400">{tempAnalytics.methodology_note}</p>
         </div>
       ) : null}
     </section>

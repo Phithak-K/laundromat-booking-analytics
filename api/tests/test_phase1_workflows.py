@@ -4,6 +4,7 @@ $jsonSchema validators, and Graceful Turnover multi-document ACID transactions.
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from datetime import timedelta
 from decimal import Decimal
@@ -42,7 +43,15 @@ from app.schemas import (
     StoreSettingsUpdate,
     WaterTemperature,
 )
-from app.services import audit_service, booking_service, holding_service, maintenance_service, settings_service
+from app.services import (
+    audit_service,
+    booking_service,
+    email_service,
+    holding_service,
+    lifecycle_service,
+    maintenance_service,
+    settings_service,
+)
 from app.utils.security import generate_locker_pin, hash_locker_pin, verify_locker_pin
 from app.utils.serializers import prepare_mongo_doc, utc_now
 
@@ -274,6 +283,7 @@ class _FakeDb:
 class _FakeRedis:
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
 
     async def set(
         self,
@@ -283,16 +293,34 @@ class _FakeRedis:
         nx: bool = False,
         ex: int | None = None,
     ) -> bool:
-        _ = ex
         if nx and key in self.store:
             return False
         self.store[key] = value
+        if ex is not None:
+            self.ttls[key] = int(ex)
         return True
 
     async def get(self, key: str) -> str | None:
         return self.store.get(key)
 
+    async def incr(self, key: str) -> int:
+        val = int(self.store.get(key, "0")) + 1
+        self.store[key] = str(val)
+        return val
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        if key not in self.store:
+            return False
+        self.ttls[key] = int(seconds)
+        return True
+
+    async def ttl(self, key: str) -> int:
+        if key not in self.store:
+            return -2
+        return self.ttls.get(key, -1)
+
     async def delete(self, key: str) -> int:
+        self.ttls.pop(key, None)
         return 1 if self.store.pop(key, None) is not None else 0
 
 
@@ -706,178 +734,6 @@ async def test_scheduled_booking_separate_pickup_and_overlap_prevention() -> Non
     assert str(db.machines.docs[0]["current_booking_id"]) == imminent.id
 
 
-@pytest.mark.asyncio
-async def test_maintenance_reset_preserves_lifetime_cycles_and_logs_history() -> None:
-    """Verify maintenance ACID transaction, Decimal128 cost storage, baseline reset, and RUNNING guard."""
-    # Reject binary float for maintenance cost
-    with pytest.raises(ValidationError):
-        MaintenanceRecordCreate(cost_thb=150.5)  # type: ignore[arg-type]
-
-    machine = _sample_machine_doc()
-    machine["cycle_count"] = 195
-    machine["status"] = MachineStatus.MAINTENANCE.value
-    machine_id = str(machine["_id"])
-    db = _FakeDb(machines=[machine])
-
-    # 1) Log drum cleaning with counter reset + restore AVAILABLE
-    res1 = await maintenance_service.record_machine_maintenance(
-        db,  # type: ignore[arg-type]
-        machine_id,
-        MaintenanceRecordCreate(
-            maintenance_type=MaintenanceType.DRUM_CLEAN,
-            performed_by="ช่างเอก",
-            notes="ล้างถังด้วยน้ำยาฆ่าเชื้อและทำความสะอาดท่อเดรน",
-            cost_thb=Decimal("150.00"),
-            reset_cycle_counter=True,
-            restore_available=True,
-        ),
-    )
-    assert res1.machine.cycle_count == 195  # lifetime preserved
-    assert res1.machine.last_maintained_cycle_count == 195
-    assert res1.machine.cycles_since_maintenance == 0
-    assert res1.machine.status == MachineStatus.AVAILABLE
-    assert res1.machine.last_maintained_at is not None
-    assert res1.log.cycles_at_maintenance == 195
-    assert res1.log.cycles_since_previous == 195
-    assert res1.log.counter_reset is True
-    assert res1.log.cost_thb == Decimal("150.00")
-    assert isinstance(db.maintenance_logs.docs[0]["cost_thb"], Decimal128)
-    assert db.client.last_session is not None
-    assert db.client.last_session.txn_committed == 1
-
-    # 2) After 12 new cycles, inspection without resetting counter keeps baseline at 195
-    db.machines.docs[0]["cycle_count"] = 207
-    res2 = await maintenance_service.record_machine_maintenance(
-        db,  # type: ignore[arg-type]
-        machine_id,
-        MaintenanceRecordCreate(
-            maintenance_type=MaintenanceType.BELT_CHECK,
-            performed_by="เจ้าของร้าน",
-            notes="ตรวจเช็กความตึงสายพาน ปกติดี",
-            cost_thb=Decimal("0.00"),
-            reset_cycle_counter=False,
-        ),
-    )
-    assert res2.machine.cycle_count == 207
-    assert res2.machine.last_maintained_cycle_count == 195
-    assert res2.machine.cycles_since_maintenance == 12
-    assert res2.log.cycles_since_previous == 12
-    assert res2.log.counter_reset is False
-
-    # 3) Reject logging maintenance while machine is RUNNING (409 Conflict)
-    db.machines.docs[0]["status"] = MachineStatus.RUNNING.value
-    with pytest.raises(HTTPException) as running_exc:
-        await maintenance_service.record_machine_maintenance(
-            db,  # type: ignore[arg-type]
-            machine_id,
-            MaintenanceRecordCreate(maintenance_type=MaintenanceType.FILTER_CLEAN),
-        )
-    assert running_exc.value.status_code == 409
-    assert db.client.last_session.txn_aborted == 1
-
-    # 4) Listing logs returns newest-first history
-    logs = await maintenance_service.list_maintenance_logs(
-        db,  # type: ignore[arg-type]
-        machine_id=machine_id,
-    )
-    assert len(logs) == 2
-    assert logs[0].maintenance_type == MaintenanceType.BELT_CHECK
-    assert logs[1].maintenance_type == MaintenanceType.DRUM_CLEAN
-
-
-@pytest.mark.asyncio
-async def test_audit_trail_captures_manual_override_tariff_change_and_maintenance() -> None:
-    """Verify Audit Trail records tariff mode changes, locker manual overrides, and maintenance logs."""
-    machine = _sample_machine_doc()
-    machine_id = str(machine["_id"])
-    locker = prepare_mongo_doc(
-        holding_service.build_holding_slot_doc(
-            slot_code="L-01",
-            zone="Smart Locker",
-            slot_type=HoldingSlotType.LOCKER,
-        )
-    )
-    locker["_id"] = ObjectId()
-    db = _FakeDb(machines=[machine], holding_slots=[locker])
-    redis_fake = _FakeRedis()
-
-    # 1) Tariff change FLAT -> TOU records TARIFF_SETTINGS_UPDATED (MEDIUM) with diff
-    await settings_service.update_store_settings(
-        db,  # type: ignore[arg-type]
-        StoreSettingsUpdate(
-            electricity_rate_mode=ElectricityRateMode.TOU,
-            flat_rate_per_kwh_thb=Decimal("4.8000"),
-        ),
-    )
-    # Re-saving identical values must NOT emit a duplicate audit record
-    await settings_service.update_store_settings(
-        db,  # type: ignore[arg-type]
-        StoreSettingsUpdate(
-            electricity_rate_mode=ElectricityRateMode.TOU,
-            flat_rate_per_kwh_thb=Decimal("4.8000"),
-        ),
-    )
-    tariff_logs = await audit_service.list_audit_logs(
-        db,  # type: ignore[arg-type]
-        action=AuditAction.TARIFF_SETTINGS_UPDATED,
-    )
-    assert len(tariff_logs) == 1
-    assert tariff_logs[0].severity == AuditSeverity.MEDIUM
-    assert tariff_logs[0].changes["electricity_rate_mode"] == "FLAT -> TOU"
-    assert tariff_logs[0].changes["flat_rate_per_kwh_thb"] == "4.5000 -> 4.8000"
-
-    # 2) Move a completed wash to LOCKER, then unlock with owner manual_override=True -> HIGH severity audit
-    booking = await booking_service.create_booking(
-        db,  # type: ignore[arg-type]
-        redis_fake,  # type: ignore[arg-type]
-        BookingCreate(machine_id=machine_id, customer_alias="Mint", water_temp=WaterTemperature.COLD),
-    )
-    await booking_service.transition_booking_status(
-        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
-    )
-    await booking_service.transition_booking_status(
-        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
-    )
-    await booking_service.transition_booking_status(
-        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED)  # type: ignore[arg-type]
-    )
-    await holding_service.assign_booking_to_holding_slot(
-        db,  # type: ignore[arg-type]
-        HoldingSlotAssignRequest(booking_id=booking.id, slot_code="L-01"),
-    )
-    release_res = await holding_service.release_holding_slot(
-        db,  # type: ignore[arg-type]
-        "L-01",
-        HoldingSlotReleaseRequest(manual_override=True),
-    )
-    assert release_res.released_via_override is True
-
-    override_logs = await audit_service.list_audit_logs(
-        db,  # type: ignore[arg-type]
-        action=AuditAction.LOCKER_MANUAL_OVERRIDE,
-    )
-    assert len(override_logs) == 1
-    assert override_logs[0].severity == AuditSeverity.HIGH
-    assert override_logs[0].target_id == "L-01"
-    assert override_logs[0].changes["manual_override"] is True
-
-    # 3) Recording maintenance also appends a MAINTENANCE_RECORDED (INFO) entry inside the same transaction
-    await maintenance_service.record_machine_maintenance(
-        db,  # type: ignore[arg-type]
-        machine_id,
-        MaintenanceRecordCreate(
-            maintenance_type=MaintenanceType.DRUM_CLEAN,
-            performed_by="เจ้าของร้าน",
-            cost_thb=Decimal("100.00"),
-        ),
-    )
-
-    all_logs = await audit_service.list_audit_logs(db)  # type: ignore[arg-type]
-    assert len(all_logs) == 3
-    assert all_logs[0].action == AuditAction.MAINTENANCE_RECORDED
-    assert all_logs[1].action == AuditAction.LOCKER_MANUAL_OVERRIDE
-    assert all_logs[2].action == AuditAction.TARIFF_SETTINGS_UPDATED
-
     # Cancelling a different future SCHEDULED booking must NOT release the claimed machine
     await booking_service.transition_booking_status(
         db,  # type: ignore[arg-type]
@@ -1060,3 +916,466 @@ async def test_audit_trail_captures_manual_override_tariff_change_and_maintenanc
     assert all_logs[0].action == AuditAction.MAINTENANCE_RECORDED
     assert all_logs[1].action == AuditAction.LOCKER_MANUAL_OVERRIDE
     assert all_logs[2].action == AuditAction.TARIFF_SETTINGS_UPDATED
+
+
+def test_email_html_escaping_prevents_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """User-supplied names/aliases must be HTML-escaped in branded email templates."""
+    captured: list[dict[str, Any]] = []
+
+    def _fake_dispatch(**kwargs: Any) -> None:
+        captured.append(kwargs)
+
+    monkeypatch.setattr(email_service, "dispatch_email_background", _fake_dispatch)
+
+    payload_name = '<script>alert("xss")</script> & <b>Bold</b>'
+    email_service.notify_welcome(to_email="victim@example.com", display_name=payload_name)
+    email_service.notify_booking_reserved(
+        to_email="victim@example.com",
+        customer_alias='<img src=x onerror=alert(1)>',
+        booking_code="SF-TEST01",
+        machine_code="W-10A",
+        water_temp="WARM",
+        total_thb="50.00",
+        hold_expires_at=utc_now() + timedelta(minutes=5),
+    )
+
+    assert len(captured) == 2
+    welcome_html = str(captured[0]["html_body"])
+    assert "<script>" not in welcome_html
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in welcome_html
+
+    booking_html = str(captured[1]["html_body"])
+    assert "<img" not in booking_html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in booking_html
+
+    direct_html = email_service.build_branded_html(
+        title="<b>Title</b>",
+        badge="<tag>",
+        body_lines=["safe"],
+        highlight='<a href="evil">click</a>',
+    )
+    assert "<b>Title</b>" not in direct_html
+    assert "&lt;b&gt;Title&lt;/b&gt;" in direct_html
+    assert "&lt;a href=&quot;evil&quot;&gt;click&lt;/a&gt;" in direct_html
+
+
+@pytest.mark.asyncio
+async def test_booking_transition_enforces_owner_or_customer_idor_guard() -> None:
+    """Only the booking's customer or an authenticated shop owner may transition a booking."""
+    machine = _sample_machine_doc()
+    db = _FakeDb(machines=[machine])
+    redis_fake = _FakeRedis()
+    machine_id = str(machine["_id"])
+    user_a = str(ObjectId())
+    user_b = str(ObjectId())
+
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Alice", water_temp=WaterTemperature.COLD),
+        customer_user_id=user_a,
+        customer_email="alice@example.com",
+    )
+
+    # Another customer (User B) cannot cancel or check in User A's booking -> HTTP 403
+    with pytest.raises(HTTPException) as idor_exc:
+        await booking_service.transition_booking_status(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            booking.id,
+            BookingTransitionRequest(target_status=BookingStatus.CANCELLED),
+            actor_user_id=user_b,
+            is_owner=False,
+            enforce_actor_check=True,
+        )
+    assert idor_exc.value.status_code == 403
+
+    # User A can check in their own booking
+    checked_in = await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        booking.id,
+        BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN),
+        actor_user_id=user_a,
+        is_owner=False,
+        enforce_actor_check=True,
+    )
+    assert checked_in.status == BookingStatus.CHECKED_IN
+
+    # Customer cannot self-trigger staff-only MOVED_TO_HOLDING -> HTTP 403
+    with pytest.raises(HTTPException) as staff_exc:
+        await booking_service.transition_booking_status(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            booking.id,
+            BookingTransitionRequest(target_status=BookingStatus.MOVED_TO_HOLDING, holding_slot_code="H-01"),
+            actor_user_id=user_a,
+            is_owner=False,
+            enforce_actor_check=True,
+        )
+    assert staff_exc.value.status_code == 403
+
+    # Shop owner can transition any booking with is_owner=True
+    cancelled_by_owner = await booking_service.transition_booking_status(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        booking.id,
+        BookingTransitionRequest(target_status=BookingStatus.CANCELLED),
+        actor_user_id=None,
+        is_owner=True,
+        enforce_actor_check=True,
+    )
+    assert cancelled_by_owner.status == BookingStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_locker_pin_redis_rate_limit_blocks_after_5_failures() -> None:
+    """Redis counter locks 4-digit LOCKER PIN after 5 wrong tries (HTTP 429) and clears on success/override."""
+    machine = _sample_machine_doc()
+    locker = holding_service.build_holding_slot_doc(
+        slot_code="L-01",
+        zone="Smart Locker Wall",
+        slot_type=HoldingSlotType.LOCKER,
+    )
+    locker["_id"] = ObjectId()
+    db = _FakeDb(machines=[machine], holding_slots=[locker])
+    redis_fake = _FakeRedis()
+    machine_id = str(machine["_id"])
+
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Som", water_temp=WaterTemperature.COLD),
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.WASH_COMPLETED)  # type: ignore[arg-type]
+    )
+    assign_res = await holding_service.assign_booking_to_holding_slot(
+        db,  # type: ignore[arg-type]
+        HoldingSlotAssignRequest(booking_id=booking.id, slot_code="L-01"),
+        redis_client=redis_fake,  # type: ignore[arg-type]
+    )
+    assert assign_res.one_time_pin is not None
+    valid_pin = assign_res.one_time_pin
+    wrong_pin = "0000" if valid_pin != "0000" else "9999"
+
+    rate_key = holding_service.locker_pin_rate_limit_key("L-01")
+    for attempt in range(1, holding_service.LOCKER_PIN_MAX_ATTEMPTS + 1):
+        with pytest.raises(HTTPException) as err:
+            await holding_service.release_holding_slot(
+                db,  # type: ignore[arg-type]
+                "L-01",
+                HoldingSlotReleaseRequest(pin=wrong_pin),
+                redis_client=redis_fake,  # type: ignore[arg-type]
+            )
+        assert err.value.status_code == 403
+        assert redis_fake.store[rate_key] == str(attempt)
+    assert redis_fake.ttls[rate_key] == holding_service.LOCKER_PIN_LOCKOUT_SECONDS
+
+    # 6th attempt must be blocked with HTTP 429 even if the correct PIN is supplied
+    with pytest.raises(HTTPException) as locked_exc:
+        await holding_service.release_holding_slot(
+            db,  # type: ignore[arg-type]
+            "L-01",
+            HoldingSlotReleaseRequest(pin=valid_pin),
+            redis_client=redis_fake,  # type: ignore[arg-type]
+        )
+    assert locked_exc.value.status_code == 429
+    assert locked_exc.value.headers is not None
+    assert "Retry-After" in locked_exc.value.headers
+
+    # Owner manual_override bypasses lockout and clears the Redis counter
+    override_res = await holding_service.release_holding_slot(
+        db,  # type: ignore[arg-type]
+        "L-01",
+        HoldingSlotReleaseRequest(manual_override=True),
+        redis_client=redis_fake,  # type: ignore[arg-type]
+    )
+    assert override_res.released_via_override is True
+    assert rate_key not in redis_fake.store
+
+
+@pytest.mark.asyncio
+async def test_startup_crash_recovery_resets_stuck_running_machines_and_logs_audit() -> None:
+    """Startup recovery transitions booked RUNNING cycles to WASH_COMPLETED and walk-in RUNNING to AVAILABLE."""
+    booked_machine = _sample_machine_doc()
+    initial_cycles = int(booked_machine["cycle_count"])
+    walkin_machine = _sample_machine_doc()
+    walkin_machine["code"] = "W-10B"
+    walkin_machine["status"] = MachineStatus.RUNNING.value
+
+    db = _FakeDb(machines=[booked_machine, walkin_machine])
+    redis_fake = _FakeRedis()
+    booked_mid = str(booked_machine["_id"])
+    walkin_mid = str(walkin_machine["_id"])
+    await redis_fake.set(booking_service.hold_lock_key(walkin_mid), "stale", ex=300)
+
+    # Put booked machine into RUNNING via normal booking lifecycle
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=booked_mid, customer_alias="Boss", water_temp=WaterTemperature.COLD),
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
+    )
+
+    summary = await lifecycle_service.recover_interrupted_running_machines(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+    )
+    assert set(summary["recovered_machines"]) == {"W-10A", "W-10B"}
+    assert summary["recovered_bookings"] == [booking.booking_code]
+
+    # Booked machine recovered cleanly to WASH_COMPLETED (and incremented cycle_count)
+    assert db.machines.docs[0]["status"] == MachineStatus.WASH_COMPLETED.value
+    assert db.machines.docs[0]["cycle_count"] == initial_cycles + 1
+    assert db.bookings.docs[0]["status"] == BookingStatus.WASH_COMPLETED.value
+
+    # Walk-in machine recovered back to AVAILABLE and cleared stale Redis lock
+    assert db.machines.docs[1]["status"] == MachineStatus.AVAILABLE.value
+    assert db.machines.docs[1]["current_booking_id"] is None
+    assert booking_service.hold_lock_key(walkin_mid) not in redis_fake.store
+
+    # Both recoveries logged in audit_logs as SYSTEM_RECOVERY (MEDIUM)
+    recovery_logs = await audit_service.list_audit_logs(
+        db,  # type: ignore[arg-type]
+        action=AuditAction.SYSTEM_RECOVERY,
+    )
+    assert len(recovery_logs) == 2
+    assert all(entry.severity == AuditSeverity.MEDIUM and entry.actor == "SYSTEM" for entry in recovery_logs)
+
+    # Idempotency: re-running startup recovery produces zero duplicate changes or audit logs
+    second_pass = await lifecycle_service.recover_interrupted_running_machines(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+    )
+    assert second_pass == {"recovered_machines": [], "recovered_bookings": []}
+
+
+@pytest.mark.asyncio
+async def test_background_hold_sweeper_expires_stale_holds_automatically() -> None:
+    """BackgroundHoldSweeper automatically releases expired 5-min RESERVED holds without manual requests."""
+    machine = _sample_machine_doc()
+    db = _FakeDb(machines=[machine])
+    redis_fake = _FakeRedis()
+    machine_id = str(machine["_id"])
+
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="AutoSweep", water_temp=WaterTemperature.COLD),
+    )
+    # Simulate hold TTL elapsed in the past
+    db.bookings.docs[0]["hold_expires_at"] = utc_now() - timedelta(seconds=10)
+
+    sweeper = lifecycle_service.BackgroundHoldSweeper(interval_seconds=1)
+    await sweeper.start(db, redis_fake)  # type: ignore[arg-type]
+    assert sweeper.is_running is True
+    await asyncio.sleep(0.05)
+    await sweeper.stop()
+    assert sweeper.is_running is False
+
+    assert db.bookings.docs[0]["status"] == BookingStatus.EXPIRED.value
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+    assert booking_service.hold_lock_key(machine_id) not in redis_fake.store
+    assert booking.id in [str(db.bookings.docs[0]["_id"])]
+
+
+@pytest.mark.asyncio
+async def test_customer_login_redis_rate_limit_locks_after_5_failures() -> None:
+    """Redis counter locks repeated wrong customer login attempts with HTTP 429 and clears on success."""
+    from app.config import Settings
+    from app.schemas import CustomerLoginRequest, CustomerRegisterRequest
+    from app.services import auth_service
+
+    db = _FakeDb()
+    redis_fake = _FakeRedis()
+    test_settings = Settings(auth_secret_key="unit-test-secret", mail_enabled=False)
+
+    await auth_service.register_customer(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        CustomerRegisterRequest(
+            email="rate@example.com",
+            password="correct-password",
+            display_name="Rate Tester",
+        ),
+        settings=test_settings,
+    )
+
+    rate_key = auth_service.login_rate_limit_key("rate@example.com")
+    # 1 wrong attempt followed by a valid login must reset counter
+    with pytest.raises(HTTPException) as bad1:
+        await auth_service.login_customer(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            CustomerLoginRequest(email="rate@example.com", password="wrong"),
+            settings=test_settings,
+        )
+    assert bad1.value.status_code == 401
+    assert redis_fake.store[rate_key] == "1"
+
+    ok_login = await auth_service.login_customer(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        CustomerLoginRequest(email="rate@example.com", password="correct-password"),
+        settings=test_settings,
+    )
+    assert ok_login.access_token
+    assert rate_key not in redis_fake.store
+
+    # 5 consecutive failures lock out the 6th attempt with HTTP 429 + Retry-After
+    for _ in range(auth_service.LOGIN_MAX_FAILED_ATTEMPTS):
+        with pytest.raises(HTTPException) as err:
+            await auth_service.login_customer(
+                db,  # type: ignore[arg-type]
+                redis_fake,  # type: ignore[arg-type]
+                CustomerLoginRequest(email="rate@example.com", password="wrong"),
+                settings=test_settings,
+            )
+        assert err.value.status_code == 401
+
+    with pytest.raises(HTTPException) as locked:
+        await auth_service.login_customer(
+            db,  # type: ignore[arg-type]
+            redis_fake,  # type: ignore[arg-type]
+            CustomerLoginRequest(email="rate@example.com", password="correct-password"),
+            settings=test_settings,
+        )
+    assert locked.value.status_code == 429
+    assert locked.value.headers is not None
+    assert "Retry-After" in locked.value.headers
+
+
+@pytest.mark.asyncio
+async def test_customer_email_preference_toggle_suppresses_transactional_emails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Turning off `email_notifications_enabled` suppresses booking notification emails."""
+    from app.config import Settings
+    from app.schemas import CustomerPreferencesUpdate, CustomerRegisterRequest
+    from app.services import auth_service
+
+    machine = _sample_machine_doc()
+    db = _FakeDb(machines=[machine])
+    redis_fake = _FakeRedis()
+    test_settings = Settings(auth_secret_key="unit-test-secret", mail_enabled=False)
+
+    sent_subjects: list[str] = []
+    monkeypatch.setattr(
+        email_service,
+        "dispatch_email_background",
+        lambda **kwargs: sent_subjects.append(str(kwargs.get("subject", ""))),
+    )
+
+    reg = await auth_service.register_customer(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        CustomerRegisterRequest(
+            email="quiet@example.com",
+            password="password123",
+            display_name="Quiet User",
+        ),
+        settings=test_settings,
+    )
+    sent_subjects.clear()
+
+    # Disable email notifications in MongoDB `users`
+    updated_user = await auth_service.update_customer_preferences(
+        db,  # type: ignore[arg-type]
+        reg.user.id,
+        CustomerPreferencesUpdate(email_notifications_enabled=False),
+    )
+    assert updated_user.email_notifications_enabled is False
+    assert await email_service.should_notify_email(db, "quiet@example.com") is False  # type: ignore[arg-type]
+
+    # Creating & transitioning a booking must NOT dispatch any transactional email
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=str(machine["_id"]), customer_alias="Quiet", water_temp=WaterTemperature.COLD),
+        customer_user_id=reg.user.id,
+        customer_email="quiet@example.com",
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.CHECKED_IN)  # type: ignore[arg-type]
+    )
+    await booking_service.transition_booking_status(
+        db, redis_fake, booking.id, BookingTransitionRequest(target_status=BookingStatus.RUNNING)  # type: ignore[arg-type]
+    )
+    assert sent_subjects == []
+
+    # Re-enabling restores transactional notifications
+    re_enabled = await auth_service.update_customer_preferences(
+        db,  # type: ignore[arg-type]
+        reg.user.id,
+        CustomerPreferencesUpdate(email_notifications_enabled=True),
+    )
+    assert re_enabled.email_notifications_enabled is True
+    assert await email_service.should_notify_email(db, "quiet@example.com") is True  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_owner_cancel_booking_route_and_running_machine_status_guard() -> None:
+    """Owner cancel endpoint cancels bookings with audit log, and RUNNING machines reject status overwrite."""
+    from fastapi.testclient import TestClient
+
+    from app.db import get_db_manager, get_mongo_db
+    from app.main import create_app
+
+    machine = _sample_machine_doc()
+    db = _FakeDb(machines=[machine])
+    redis_fake = _FakeRedis()
+    machine_id = str(machine["_id"])
+
+    booking = await booking_service.create_booking(
+        db,  # type: ignore[arg-type]
+        redis_fake,  # type: ignore[arg-type]
+        BookingCreate(machine_id=machine_id, customer_alias="Korn", water_temp=WaterTemperature.COLD),
+    )
+
+    class _StubMgr:
+        redis = redis_fake
+
+    app = create_app()
+    app.dependency_overrides[get_db_manager] = lambda: _StubMgr()
+    app.dependency_overrides[get_mongo_db] = lambda: db
+    client = TestClient(app)
+
+    # Wrong passcode header rejected
+    bad_resp = client.post(
+        f"/api/bookings/{booking.id}/owner-cancel",
+        headers={"X-Owner-Passcode": "wrong"},
+    )
+    assert bad_resp.status_code == 401
+
+    # Valid owner cancel succeeds, releases machine, and logs BOOKING_OWNER_CANCELLED audit entry
+    ok_resp = client.post(f"/api/bookings/{booking.id}/owner-cancel")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["status"] == BookingStatus.CANCELLED.value
+    assert db.machines.docs[0]["status"] == MachineStatus.AVAILABLE.value
+
+    cancel_logs = await audit_service.list_audit_logs(
+        db,  # type: ignore[arg-type]
+        action=AuditAction.BOOKING_OWNER_CANCELLED,
+    )
+    assert len(cancel_logs) == 1
+    assert cancel_logs[0].target_id == booking.booking_code
+
+    # RUNNING machine rejects PATCH status -> MAINTENANCE with 409 Conflict
+    db.machines.docs[0]["status"] = MachineStatus.RUNNING.value
+    conflict_resp = client.patch(
+        f"/api/machines/{machine_id}",
+        json={"status": "MAINTENANCE"},
+    )
+    assert conflict_resp.status_code == 409

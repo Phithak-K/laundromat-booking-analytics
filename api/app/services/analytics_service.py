@@ -310,7 +310,7 @@ async def get_summary(db: AsyncDatabase[dict[str, Any]]) -> AnalyticsSummaryOut:
         actual_utility_cost_thb=actual_utility,
         gross_margin_thb=gross_margin,
         pipeline_status="live",
-        todo_notes=[
+        methodology_notes=[
             "Gross Margin = Customer Revenue - Actual Electricity (Telemetry/Fallback) - Estimated Water Cost.",
             "Excludes fixed monthly overhead (rent, internet, machine depreciation, and gas if using gas dryers).",
         ],
@@ -404,7 +404,7 @@ async def get_revenue_by_temperature(db: AsyncDatabase[dict[str, Any]]) -> Tempe
         generated_at=now,
         items=items,
         pipeline_status="live",
-        todo_note="Reconciles Tier-1 estimated utility cost against Tier-2 actual Telemetry kWh + water cost per temperature.",
+        methodology_note="Reconciles Tier-1 estimated utility cost against Tier-2 actual Telemetry kWh + water cost per temperature.",
     )
 
 
@@ -617,7 +617,7 @@ async def get_baseline_forecast(
         overall_mean = float(np.mean([float(v) for v in daily_revs])) if daily_revs else 0.0
         if overall_mean > 0:
             by_py_weekday: dict[int, list[float]] = {}
-            for row, rev_val in zip(daily_rows, daily_revs):
+            for row, rev_val in zip(daily_rows, daily_revs, strict=True):
                 mongo_dow = int(row.get("dow", 1))
                 # Convert MongoDB $dayOfWeek (1=Sun..7=Sat) -> Python weekday (0=Mon..6=Sun)
                 py_wd = 6 if mongo_dow == 1 else mongo_dow - 2

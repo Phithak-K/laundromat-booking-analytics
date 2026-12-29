@@ -1,15 +1,26 @@
 "use client";
 
+import { useState } from "react";
+import type { FormEvent } from "react";
+
 import { EmptyState } from "@/components/EmptyState";
 import { StatusBadge } from "@/components/StatusBadge";
 import { formatDateTime, formatThb } from "@/lib/format";
-import type { MachineOut } from "@/types/domain";
+import type {
+  MachineCreate,
+  MachineOut,
+  MachineStatus,
+  MachineType,
+  WaterTemperature,
+} from "@/types/domain";
 
 export interface MachineFleetTableProps {
   machines: MachineOut[];
   busyKey: string | null;
   onUnloadMachine: (machine: MachineOut) => void;
   onSelectForMaintenance: (machine: MachineOut) => void;
+  onToggleMachineStatus: (machine: MachineOut, nextStatus: MachineStatus) => void;
+  onCreateMachine: (payload: MachineCreate) => Promise<boolean>;
 }
 
 export function MachineFleetTable({
@@ -17,19 +28,149 @@ export function MachineFleetTable({
   busyKey,
   onUnloadMachine,
   onSelectForMaintenance,
+  onToggleMachineStatus,
+  onCreateMachine,
 }: MachineFleetTableProps) {
+  const [showAddForm, setShowAddForm] = useState<boolean>(false);
+  const [code, setCode] = useState<string>("");
+  const [label, setLabel] = useState<string>("");
+  const [machineType, setMachineType] = useState<MachineType>("WASHER");
+  const [capacityKg, setCapacityKg] = useState<number>(14);
+  const [basePrice, setBasePrice] = useState<string>("50.00");
+
+  async function handleAddSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!code.trim() || !label.trim()) {
+      return;
+    }
+    const isDryer = machineType === "DRYER";
+    const supportedTemps: WaterTemperature[] = isDryer
+      ? ["WARM", "HOT"]
+      : ["COLD", "WARM", "HOT"];
+    const baseNum = Number.parseFloat(basePrice);
+    const normalizedBase = Number.isFinite(baseNum) && baseNum > 0 ? baseNum.toFixed(2) : "50.00";
+    const litersPerCycle = isDryer ? "0.00" : capacityKg >= 18 ? "140.00" : capacityKg >= 14 ? "110.00" : "80.00";
+
+    const ok = await onCreateMachine({
+      code: code.trim().toUpperCase(),
+      label: label.trim(),
+      machine_type: machineType,
+      capacity_kg: capacityKg,
+      supported_temps: supportedTemps,
+      pricing: {
+        base_price_thb: normalizedBase,
+        warm_surcharge_thb: isDryer ? "0.00" : "10.00",
+        hot_surcharge_thb: isDryer ? "10.00" : "20.00",
+      },
+      energy_profile: {
+        cold_kwh_per_cycle: isDryer ? "0.0000" : "0.2800",
+        warm_kwh_per_cycle: isDryer ? "1.6500" : "0.8500",
+        hot_kwh_per_cycle: isDryer ? "2.3500" : "1.5500",
+        water_liters_per_cycle: litersPerCycle,
+      },
+      maintenance_threshold_cycles: isDryer ? 250 : 300,
+    });
+    if (ok) {
+      setCode("");
+      setLabel("");
+      setShowAddForm(false);
+    }
+  }
+
   return (
     <section className="sf-glass lg:col-span-2 rounded-2xl p-5">
-      <h2 className="text-base font-bold text-white">Machine Fleet Status</h2>
-      <p className="text-xs text-slate-400">
-        เอกสารจาก `machines` พร้อมตัวนับรอบดูแลรักษา (`cycles_since_maintenance`) และยอดสะสมตลอดอายุการใช้งาน
-      </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-base font-bold text-white">Machine Fleet Status</h2>
+          <p className="text-xs text-slate-400">
+            เอกสารจาก `machines` พร้อมตัวนับรอบดูแลรักษา (`cycles_since_maintenance`) และสลับโหมดปิดซ่อมได้ทันที
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowAddForm((prev) => !prev)}
+          className="rounded-lg border border-cyan-400/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/25"
+        >
+          {showAddForm ? "ปิดฟอร์ม" : "+ เพิ่มเครื่องใหม่"}
+        </button>
+      </div>
+
+      {showAddForm ? (
+        <form
+          onSubmit={(e) => void handleAddSubmit(e)}
+          className="mt-4 grid gap-3 rounded-xl border border-cyan-400/25 bg-[#09090f]/75 p-4 text-xs sm:grid-cols-5"
+        >
+          <div>
+            <label className="block text-[11px] text-slate-400">รหัสตู้ (Code)</label>
+            <input
+              type="text"
+              required
+              placeholder="W-20A"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="sf-input mt-1 w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-[11px] text-slate-400">ชื่อเรียกตู้ (Label)</label>
+            <input
+              type="text"
+              required
+              placeholder="Washer #5 (14 kg Inverter)"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              className="sf-input mt-1 w-full rounded-lg px-2.5 py-1.5 text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400">ประเภท / กก.</label>
+            <div className="mt-1 flex gap-1.5">
+              <select
+                value={machineType}
+                onChange={(e) => setMachineType(e.target.value as MachineType)}
+                className="sf-input w-full rounded-lg px-2 py-1.5 text-xs"
+              >
+                <option value="WASHER">WASHER</option>
+                <option value="DRYER">DRYER</option>
+              </select>
+              <input
+                type="number"
+                min={5}
+                max={40}
+                value={capacityKg}
+                onChange={(e) => setCapacityKg(Number.parseInt(e.target.value, 10) || 14)}
+                className="sf-input w-16 rounded-lg px-2 py-1.5 text-xs tabular-nums"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400">ราคาฐาน (฿)</label>
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type="number"
+                step="5"
+                min="10"
+                value={basePrice}
+                onChange={(e) => setBasePrice(e.target.value)}
+                className="sf-input w-full rounded-lg px-2 py-1.5 text-xs tabular-nums"
+              />
+              <button
+                type="submit"
+                disabled={busyKey === "create-machine"}
+                className="shrink-0 rounded-lg bg-cyan-500 px-3 py-1.5 font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
+              >
+                เพิ่ม
+              </button>
+            </div>
+          </div>
+        </form>
+      ) : null}
 
       {machines.length === 0 ? (
         <div className="mt-4">
           <EmptyState
             title="No machines registered"
-            description="Seed starter machines or create one via POST /api/machines."
+            description="Seed starter machines or click + เพิ่มเครื่องใหม่ above."
           />
         </div>
       ) : (
@@ -56,6 +197,7 @@ export function MachineFleetTable({
                 );
                 const overdue = sinceMaint >= machine.maintenance_threshold_cycles;
                 const nearMaintenance = pct >= 85;
+                const isStatusBusy = busyKey === `status-${machine.id}`;
                 return (
                   <tr key={machine.id} className="transition hover:bg-white/[0.025]">
                     <td className="py-3 pr-3 font-semibold text-white">
@@ -109,6 +251,25 @@ export function MachineFleetTable({
                             className="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
                           >
                             เอาผ้าออก → ว่าง
+                          </button>
+                        ) : null}
+                        {machine.status === "AVAILABLE" ? (
+                          <button
+                            type="button"
+                            disabled={isStatusBusy}
+                            onClick={() => onToggleMachineStatus(machine, "MAINTENANCE")}
+                            className="rounded-lg border border-amber-400/35 bg-amber-500/12 px-2 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/22 disabled:opacity-50"
+                          >
+                            ปิดซ่อม
+                          </button>
+                        ) : machine.status === "MAINTENANCE" || machine.status === "OFFLINE" ? (
+                          <button
+                            type="button"
+                            disabled={isStatusBusy}
+                            onClick={() => onToggleMachineStatus(machine, "AVAILABLE")}
+                            className="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                          >
+                            เปิดใช้งาน
                           </button>
                         ) : null}
                         <button

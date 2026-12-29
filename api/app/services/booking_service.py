@@ -425,20 +425,21 @@ async def _create_scheduled_booking(
                 pass
 
     booking_out = BookingOut.model_validate(serialize_mongo_doc(booking_doc))
-    email_service.notify_booking_reserved(
-        to_email=booking_out.customer_email,
-        customer_alias=booking_out.customer_alias,
-        booking_code=booking_out.booking_code,
-        machine_code=booking_out.machine_code,
-        water_temp=booking_out.water_temp.value,
-        total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
-        hold_expires_at=booking_out.hold_expires_at,
-        booking_mode=booking_out.booking_mode.value,
-        wash_start_at=booking_out.wash_start_at,
-        wash_end_at=booking_out.wash_end_at,
-        pickup_scheduled_at=booking_out.pickup_scheduled_at,
-        auto_hold_after_wash=booking_out.auto_hold_after_wash,
-    )
+    if await email_service.should_notify_email(db, booking_out.customer_email):
+        email_service.notify_booking_reserved(
+            to_email=booking_out.customer_email,
+            customer_alias=booking_out.customer_alias,
+            booking_code=booking_out.booking_code,
+            machine_code=booking_out.machine_code,
+            water_temp=booking_out.water_temp.value,
+            total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
+            hold_expires_at=booking_out.hold_expires_at,
+            booking_mode=booking_out.booking_mode.value,
+            wash_start_at=booking_out.wash_start_at,
+            wash_end_at=booking_out.wash_end_at,
+            pickup_scheduled_at=booking_out.pickup_scheduled_at,
+            auto_hold_after_wash=booking_out.auto_hold_after_wash,
+        )
     return booking_out
 
 
@@ -631,20 +632,21 @@ async def create_booking(
         raise
 
     booking_out = BookingOut.model_validate(serialize_mongo_doc(booking_doc))
-    email_service.notify_booking_reserved(
-        to_email=booking_out.customer_email,
-        customer_alias=booking_out.customer_alias,
-        booking_code=booking_out.booking_code,
-        machine_code=booking_out.machine_code,
-        water_temp=booking_out.water_temp.value,
-        total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
-        hold_expires_at=booking_out.hold_expires_at,
-        booking_mode=booking_out.booking_mode.value,
-        wash_start_at=booking_out.wash_start_at,
-        wash_end_at=booking_out.wash_end_at,
-        pickup_scheduled_at=booking_out.pickup_scheduled_at,
-        auto_hold_after_wash=booking_out.auto_hold_after_wash,
-    )
+    if await email_service.should_notify_email(db, booking_out.customer_email):
+        email_service.notify_booking_reserved(
+            to_email=booking_out.customer_email,
+            customer_alias=booking_out.customer_alias,
+            booking_code=booking_out.booking_code,
+            machine_code=booking_out.machine_code,
+            water_temp=booking_out.water_temp.value,
+            total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
+            hold_expires_at=booking_out.hold_expires_at,
+            booking_mode=booking_out.booking_mode.value,
+            wash_start_at=booking_out.wash_start_at,
+            wash_end_at=booking_out.wash_end_at,
+            pickup_scheduled_at=booking_out.pickup_scheduled_at,
+            auto_hold_after_wash=booking_out.auto_hold_after_wash,
+        )
     return booking_out
 
 
@@ -654,6 +656,9 @@ async def transition_booking_status(
     booking_id: str,
     payload: BookingTransitionRequest,
     *,
+    actor_user_id: str | None = None,
+    is_owner: bool = False,
+    enforce_actor_check: bool = False,
     timing_mode: CycleTimingMode = CycleTimingMode.REALTIME,
     weather_condition: WeatherCondition = WeatherCondition.SUNNY,
     planned_duration_minutes: int = 30,
@@ -667,6 +672,20 @@ async def transition_booking_status(
     booking_doc = await db.bookings.find_one({"_id": booking_oid})
     if booking_doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found.")
+
+    if enforce_actor_check and not is_owner:
+        owner_uid_raw = booking_doc.get("customer_user_id")
+        owner_uid = object_id_to_str(owner_uid_raw) if owner_uid_raw is not None else None
+        if not actor_user_id or owner_uid != actor_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not authorized to modify another customer's booking.",
+            )
+        if payload.target_status == BookingStatus.MOVED_TO_HOLDING:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the shop owner can move laundry into a holding slot.",
+            )
 
     current_status = BookingStatus(booking_doc["status"])
     allowed_next = ALLOWED_BOOKING_TRANSITIONS.get(current_status, set())
@@ -692,6 +711,7 @@ async def transition_booking_status(
                 booking_id=booking_id,
                 slot_code=payload.holding_slot_code,
             ),
+            redis_client=redis_client,
         )
         moved_doc = await db.bookings.find_one({"_id": booking_oid})
         if moved_doc is None:
@@ -860,29 +880,30 @@ async def transition_booking_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found after update.")
     booking_out = BookingOut.model_validate(serialize_mongo_doc(updated_doc))
 
-    if payload.target_status == BookingStatus.RUNNING:
-        email_service.notify_wash_started(
-            to_email=booking_out.customer_email,
-            customer_alias=booking_out.customer_alias,
-            booking_code=booking_out.booking_code,
-            machine_code=booking_out.machine_code,
-            water_temp=booking_out.water_temp.value,
-            estimated_finish_at=estimated_finish_at,
-        )
-    elif payload.target_status == BookingStatus.WASH_COMPLETED:
-        email_service.notify_wash_completed(
-            to_email=booking_out.customer_email,
-            customer_alias=booking_out.customer_alias,
-            booking_code=booking_out.booking_code,
-            machine_code=booking_out.machine_code,
-        )
-    elif payload.target_status == BookingStatus.COMPLETED:
-        email_service.notify_pickup_completed(
-            to_email=booking_out.customer_email,
-            customer_alias=booking_out.customer_alias,
-            booking_code=booking_out.booking_code,
-            machine_code=booking_out.machine_code,
-            total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
-        )
+    if await email_service.should_notify_email(db, booking_out.customer_email):
+        if payload.target_status == BookingStatus.RUNNING:
+            email_service.notify_wash_started(
+                to_email=booking_out.customer_email,
+                customer_alias=booking_out.customer_alias,
+                booking_code=booking_out.booking_code,
+                machine_code=booking_out.machine_code,
+                water_temp=booking_out.water_temp.value,
+                estimated_finish_at=estimated_finish_at,
+            )
+        elif payload.target_status == BookingStatus.WASH_COMPLETED:
+            email_service.notify_wash_completed(
+                to_email=booking_out.customer_email,
+                customer_alias=booking_out.customer_alias,
+                booking_code=booking_out.booking_code,
+                machine_code=booking_out.machine_code,
+            )
+        elif payload.target_status == BookingStatus.COMPLETED:
+            email_service.notify_pickup_completed(
+                to_email=booking_out.customer_email,
+                customer_alias=booking_out.customer_alias,
+                booking_code=booking_out.booking_code,
+                machine_code=booking_out.machine_code,
+                total_thb=f"{booking_out.pricing_snapshot.total_thb:.2f}",
+            )
 
     return booking_out

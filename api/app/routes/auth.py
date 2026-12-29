@@ -12,6 +12,7 @@ from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
     CustomerAuthResponse,
     CustomerLoginRequest,
+    CustomerPreferencesUpdate,
     CustomerRegisterRequest,
     CustomerUserOut,
     TestEmailResponse,
@@ -62,6 +63,19 @@ async def me_route(
     return current_user
 
 
+@router.patch(
+    "/preferences",
+    response_model=CustomerUserOut,
+    summary="Update customer notification preferences (email_notifications_enabled)",
+)
+async def update_preferences_route(
+    payload: CustomerPreferencesUpdate,
+    current_user: CustomerUserOut = Depends(require_customer_user),
+    db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
+) -> CustomerUserOut:
+    return await auth_service.update_customer_preferences(db, current_user.id, payload)
+
+
 @router.post(
     "/logout",
     summary="Revoke the active customer Bearer session in Redis",
@@ -90,11 +104,11 @@ async def test_email_route(
         to_email=current_user.email,
         subject="[SpinFlow] ทดสอบระบบแจ้งเตือนอีเมลสำเร็จ!",
         plain_text=f"สวัสดีคุณ {current_user.display_name} ระบบแจ้งเตือนอีเมล SpinFlow Smart Laundromat พร้อมใช้งานแล้ว",
-        html_body=email_service._build_branded_html(
+        html_body=email_service.build_branded_html(
             "ทดสอบแจ้งเตือนอีเมลสำเร็จ!",
             "SMTP TEST",
             [
-                f"สวัสดีคุณ <strong>{current_user.display_name}</strong>,",
+                f"สวัสดีคุณ <strong>{email_service.escape_html(current_user.display_name)}</strong>,",
                 "ระบบแจ้งเตือนอีเมลของ <strong>SpinFlow Smart Laundromat</strong> เชื่อมต่อ SMTP สำเร็จเรียบร้อยแล้ว",
                 "เมื่อคุณจองคิว เริ่มซัก ซักเสร็จ หรือผ้าถูกย้ายเข้าช่องพัก ระบบจะแจ้งเตือนมายังอีเมลนี้ทันทีครับ",
             ],

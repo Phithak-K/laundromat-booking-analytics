@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pymongo.asynchronous.database import AsyncDatabase
 
-from app.db import get_mongo_db
+from app.db import DatabaseManager, get_db_manager, get_mongo_db
 from app.schemas import (
     HoldingSlotAssignRequest,
     HoldingSlotAssignResponse,
@@ -53,10 +53,15 @@ async def create_holding_slot(
 )
 async def assign_holding_slot(
     payload: HoldingSlotAssignRequest,
+    db_manager: DatabaseManager = Depends(get_db_manager),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> HoldingSlotAssignResponse:
     try:
-        return await holding_service.assign_booking_to_holding_slot(db, payload)
+        return await holding_service.assign_booking_to_holding_slot(
+            db,
+            payload,
+            redis_client=db_manager.redis,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
@@ -64,14 +69,20 @@ async def assign_holding_slot(
 @router.post(
     "/{slot_code}/release",
     response_model=HoldingSlotReleaseResponse,
-    summary="Release an occupied BASKET or LOCKER slot (verifies 4-digit PIN for LOCKER) and complete booking",
+    summary="Release an occupied BASKET or LOCKER slot (verifies 4-digit PIN with Redis rate limit) and complete booking",
 )
 async def release_holding_slot(
     slot_code: str,
     payload: HoldingSlotReleaseRequest,
     request: Request,
+    db_manager: DatabaseManager = Depends(get_db_manager),
     db: AsyncDatabase[dict[str, Any]] = Depends(get_mongo_db),
 ) -> HoldingSlotReleaseResponse:
     if payload.manual_override:
         await require_owner_access(request)
-    return await holding_service.release_holding_slot(db, slot_code, payload)
+    return await holding_service.release_holding_slot(
+        db,
+        slot_code,
+        payload,
+        redis_client=db_manager.redis,
+    )
